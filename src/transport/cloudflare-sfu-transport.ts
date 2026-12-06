@@ -1,8 +1,10 @@
 import type { QualityPreset } from '../config/presets';
 import { StatsCollector } from '../diagnostics/stats-collector';
+import { ReconnectBackoff } from '../resilience/backoff';
 import type {
   DiagnosticsSnapshot,
   PortalConfig,
+  PortalSignal,
   RemotePeerFeed,
 } from '../types/portal';
 import type {
@@ -25,8 +27,18 @@ interface SfuPeerAnnounce {
   tracks: PublishedTrackDescriptor[];
 }
 
+type SfuBridgeMessage =
+  | SfuPeerAnnounce
+  | {
+      type: 'portal-signal';
+      room: string;
+      unitId: string;
+      signal: PortalSignal;
+    };
+
 interface SfuBridgeHandlers {
   onPeerAnnounce: (announce: SfuPeerAnnounce) => void;
+  onPortalSignal: (signal: PortalSignal) => void;
 }
 
 /**
@@ -36,7 +48,7 @@ interface SfuBridgeHandlers {
  */
 interface SfuSignalingBridge {
   connect(roomName: string, selfId: string, handlers: SfuBridgeHandlers): Promise<void>;
-  broadcast(msg: SfuPeerAnnounce): void;
+  broadcast(msg: SfuBridgeMessage): void;
   disconnect(): void;
 }
 
@@ -54,14 +66,19 @@ class BroadcastChannelSfuBridge implements SfuSignalingBridge {
       return;
     }
     this.channel = new BroadcastChannel(`saea-cf-sfu-${roomName}`);
-    this.channel.onmessage = (event: MessageEvent<SfuPeerAnnounce>) => {
-      if (event.data && event.data.unitId !== this.selfId) {
+    this.channel.onmessage = (event: MessageEvent<SfuBridgeMessage>) => {
+      if (!event.data || event.data.unitId === this.selfId) {
+        return;
+      }
+      if (event.data.type === 'portal-signal') {
+        handlers.onPortalSignal(event.data.signal);
+      } else {
         handlers.onPeerAnnounce(event.data);
       }
     };
   }
 
-  broadcast(msg: SfuPeerAnnounce): void {
+  broadcast(msg: SfuBridgeMessage): void {
     try {
       this.channel?.postMessage(msg);
     } catch {
@@ -79,8 +96,13 @@ class BroadcastChannelSfuBridge implements SfuSignalingBridge {
 
 class WebSocketSfuBridge implements SfuSignalingBridge {
   private readonly baseUrl: string;
+  private readonly backoff = new ReconnectBackoff(1000, 20_000, 2);
   private ws: WebSocket | null = null;
   private selfId = '';
+  private roomName = '';
+  private handlers: SfuBridgeHandlers | null = null;
+  private reconnectTimer: number | null = null;
+  private closedManually = false;
 
   constructor(baseUrl: string) {
     this.baseUrl = baseUrl;
@@ -91,32 +113,61 @@ class WebSocketSfuBridge implements SfuSignalingBridge {
     selfId: string,
     handlers: SfuBridgeHandlers,
   ): Promise<void> {
+    this.roomName = roomName;
     this.selfId = selfId;
+    this.handlers = handlers;
+    this.closedManually = false;
+    await this.openSocket();
+  }
+
+  private async openSocket(): Promise<void> {
     const target = new URL(this.baseUrl);
-    target.searchParams.set('room', roomName);
-    target.searchParams.set('unit', selfId);
+    target.searchParams.set('room', this.roomName);
+    target.searchParams.set('unit', this.selfId);
 
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(target.toString());
       this.ws = ws;
+      let settled = false;
 
       const timer = window.setTimeout(() => {
-        reject(new Error('Tempo esgotado na sinalização WebSocket do Cloudflare SFU.'));
+        if (!settled) {
+          settled = true;
+          reject(new Error('Tempo esgotado na sinalização WebSocket do Cloudflare SFU.'));
+        }
       }, 6000);
 
       ws.onopen = () => {
         window.clearTimeout(timer);
-        resolve();
+        this.backoff.reset();
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
       };
       ws.onerror = () => {
         window.clearTimeout(timer);
-        reject(new Error('Falha na sinalização WebSocket do Cloudflare SFU.'));
+        if (!settled) {
+          settled = true;
+          reject(new Error('Falha na sinalização WebSocket do Cloudflare SFU.'));
+        }
+      };
+      ws.onclose = () => {
+        window.clearTimeout(timer);
+        if (!this.closedManually) {
+          this.scheduleReconnect();
+        }
       };
       ws.onmessage = (event) => {
         try {
-          const parsed = JSON.parse(String(event.data)) as SfuPeerAnnounce;
-          if (parsed && parsed.unitId !== this.selfId) {
-            handlers.onPeerAnnounce(parsed);
+          const parsed = JSON.parse(String(event.data)) as SfuBridgeMessage;
+          if (!parsed || parsed.unitId === this.selfId) {
+            return;
+          }
+          if (parsed.type === 'portal-signal') {
+            this.handlers?.onPortalSignal(parsed.signal);
+          } else {
+            this.handlers?.onPeerAnnounce(parsed);
           }
         } catch {
           // Ignore malformed message
@@ -125,13 +176,33 @@ class WebSocketSfuBridge implements SfuSignalingBridge {
     });
   }
 
-  broadcast(msg: SfuPeerAnnounce): void {
+  private scheduleReconnect(): void {
+    if (this.closedManually || this.reconnectTimer !== null) {
+      return;
+    }
+    const delayMs = this.backoff.nextDelayMs();
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.closedManually) {
+        void this.openSocket().catch(() => {
+          this.scheduleReconnect();
+        });
+      }
+    }, delayMs);
+  }
+
+  broadcast(msg: SfuBridgeMessage): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
     }
   }
 
   disconnect(): void {
+    this.closedManually = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -183,6 +254,7 @@ export class CloudflareSfuTransport implements PortalTransport {
   private localVideoTrackName = '';
   private localAudioTrackName = '';
   private announceTimer: number | null = null;
+  private pruneTimer: number | null = null;
   private disconnected = false;
 
   constructor(
@@ -278,12 +350,32 @@ export class CloudflareSfuTransport implements PortalTransport {
       onPeerAnnounce: (announce) => {
         void this.handlePeerAnnounce(announce);
       },
+      onPortalSignal: (signal) => {
+        this.events.onSignal?.(signal);
+      },
     });
 
     this.sendLocalAnnounce();
     this.announceTimer = window.setInterval(() => {
       if (!this.disconnected) {
         this.sendLocalAnnounce();
+      }
+    }, 5000);
+
+    this.pruneTimer = window.setInterval(() => {
+      if (this.disconnected) {
+        return;
+      }
+      const now = Date.now();
+      let changed = false;
+      for (const [unitId, peer] of this.remotePeers.entries()) {
+        if (now - peer.lastSeenAt > 20_000) {
+          this.removeRemotePeer(unitId);
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.emitPeers();
       }
     }, 5000);
 
@@ -296,6 +388,10 @@ export class CloudflareSfuTransport implements PortalTransport {
     if (this.announceTimer !== null) {
       window.clearInterval(this.announceTimer);
       this.announceTimer = null;
+    }
+    if (this.pruneTimer !== null) {
+      window.clearInterval(this.pruneTimer);
+      this.pruneTimer = null;
     }
 
     if (this.bridge && this.config && this.sessionId) {
@@ -328,8 +424,11 @@ export class CloudflareSfuTransport implements PortalTransport {
     this.emitPeers();
   }
 
-  async publishVideoTrack(track: MediaStreamTrack, preset: QualityPreset): Promise<void> {
-    if (!this.videoTransceiver) {
+  async publishVideoTrack(
+    track: MediaStreamTrack | null,
+    preset: QualityPreset,
+  ): Promise<void> {
+    if (!this.videoTransceiver || !track) {
       return;
     }
     await this.videoTransceiver.sender.replaceTrack(track);
@@ -371,6 +470,18 @@ export class CloudflareSfuTransport implements PortalTransport {
     this.sendLocalAnnounce();
   }
 
+  async sendSignal(signal: PortalSignal): Promise<void> {
+    if (this.disconnected || !this.bridge || !this.config) {
+      return;
+    }
+    this.bridge.broadcast({
+      type: 'portal-signal',
+      room: this.roomName,
+      unitId: this.config.unit,
+      signal,
+    });
+  }
+
   async collectStats(): Promise<Partial<DiagnosticsSnapshot>> {
     if (!this.pc) {
       return {};
@@ -403,11 +514,11 @@ export class CloudflareSfuTransport implements PortalTransport {
   }
 
   private async publishInitialTracks(
-    videoTrack: MediaStreamTrack,
+    videoTrack: MediaStreamTrack | null,
     audioTrack: MediaStreamTrack | null,
     preset: QualityPreset,
   ): Promise<void> {
-    if (!this.pc) {
+    if (!this.pc || !videoTrack) {
       return;
     }
 
@@ -479,7 +590,7 @@ export class CloudflareSfuTransport implements PortalTransport {
 
     if (announce.type === 'sfu-leave') {
       if (this.remotePeers.has(announce.unitId)) {
-        this.remotePeers.delete(announce.unitId);
+        this.removeRemotePeer(announce.unitId);
         this.emitPeers();
       }
       return;
@@ -586,6 +697,19 @@ export class CloudflareSfuTransport implements PortalTransport {
     } catch {
       // Ignore
     }
+  }
+
+  private removeRemotePeer(unitId: string): void {
+    const peer = this.remotePeers.get(unitId);
+    if (!peer) {
+      return;
+    }
+    for (const [mid, owner] of this.midOwner.entries()) {
+      if (owner === peer || owner.unitId === unitId) {
+        this.midOwner.delete(mid);
+      }
+    }
+    this.remotePeers.delete(unitId);
   }
 
   private emitPeers(): void {

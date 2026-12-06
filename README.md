@@ -110,6 +110,18 @@ npm run dev
    - Aba B: `http://localhost:5173/portal?unit=rj-sul&peer=sp-norte&mode=mirror&transport=local`
 3. Se estiver no mesmo PC com apenas 1 webcam física, a segunda aba ativará automaticamente o feed visual de standby para você validar a transmissão WebRTC sem conflito de hardware.
 
+### Testar com outros dispositivos na mesma rede Wi-Fi (LAN)
+
+O servidor de desenvolvimento escuta em `0.0.0.0:5173` e inclui uma ponte automática de sinalização LAN (`/__saea_lan_signal`) para conectar dois aparelhos diferentes na mesma rede no modo `transport=local`:
+
+- **Sem câmera no outro aparelho (HTTP):** `npm run dev` e acesse `http://<SEU-IP-LOCAL>:5173/`
+- **Com câmera e microfone no celular/outro PC (HTTPS recomendado):**
+  ```bash
+  npm run dev:https
+  ```
+  Acesse `https://<SEU-IP-LOCAL>:5173/` (navegadores exigem HTTPS para liberar `getUserMedia` fora de `localhost`; aceite o certificado local de desenvolvimento no aviso do navegador).
+- Caso outro dispositivo na rede não consiga abrir a página, libere a porta `5173/TCP` no Firewall do Windows (rede Privada).
+
 ### Teste local completo com Cloudflare Pages Functions
 
 ```bash

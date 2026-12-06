@@ -3,6 +3,30 @@ export type QualityPresetId = 'eco' | 'balanced' | 'hd';
 export type TransportMode = 'auto' | 'livekit' | 'cloudflare' | 'local';
 export type ResolvedTransport = 'livekit' | 'cloudflare' | 'local';
 export type FitMode = 'cover' | 'contain';
+export type VideoCodecPreference = 'h264' | 'vp8' | 'vp9';
+export type ReactionEmoji = '👋' | '❤️' | '⭐' | '😂';
+
+export type PortalSignal =
+  | {
+      type: 'wave';
+      fromUnit: string;
+      fromName: string;
+      sentAt: number;
+    }
+  | {
+      type: 'presence';
+      fromUnit: string;
+      fromName: string;
+      present: boolean;
+      sentAt: number;
+    }
+  | {
+      type: 'reaction';
+      emoji: ReactionEmoji;
+      fromUnit: string;
+      fromName: string;
+      sentAt: number;
+    };
 
 export type ConnectionStatus =
   | 'initializing'
@@ -22,12 +46,18 @@ export interface PortalConfig {
   rotateSeconds: number;
   quality: QualityPresetId;
   transport: TransportMode;
+  codec?: VideoCodecPreference;
+  activeHours?: string;
+  presenceAdaptive?: boolean;
+  pushToTalk?: boolean;
   cameraQuery?: string;
   autoMuteSeconds: number;
   fitMode: FitMode;
   mirrorSelf: boolean;
   kiosk: boolean;
   accessKey?: string;
+  deviceId?: string;
+  deviceToken?: string;
   demoCamera: boolean;
 }
 
@@ -40,6 +70,7 @@ export interface RemotePeerFeed {
   hasVideo: boolean;
   hasAudio: boolean;
   audioMuted: boolean;
+  isSpeaking?: boolean;
   connectionQuality: 'excellent' | 'good' | 'poor' | 'unknown';
   lastSeenAt: number;
 }
@@ -65,6 +96,9 @@ export interface DiagnosticsSnapshot {
   codec: string;
   audioEnabled: boolean;
   peerCount: number;
+  presenceMode?: 'active' | 'ambient' | 'off';
+  corsRestricted?: boolean;
+  accessKeyEnabled?: boolean;
   updatedAt: number;
 }
 
@@ -75,10 +109,13 @@ export interface ServerPublicConfig {
   cloudflareSfuConfigured: boolean;
   defaultQuality: QualityPresetId;
   requiresAccessKey: boolean;
+  corsRestricted?: boolean;
+  accessKeyEnabled?: boolean;
   iceServers: RTCIceServer[];
   cfSignalingWsUrl: string | null;
 }
 
 export type RouteMatch =
   | { view: 'portal'; config: PortalConfig }
-  | { view: 'launcher'; config: PortalConfig };
+  | { view: 'screen' }
+  | { view: 'admin' };

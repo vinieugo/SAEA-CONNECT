@@ -254,6 +254,23 @@ export class LocalMediaManager {
     }
   }
 
+  suspendForSleep(): void {
+    if (this.recoveryTimer !== null) {
+      window.clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
+    this.stopCanvasLoop();
+    this.disableAudio();
+    if (this.videoTrack) {
+      try {
+        this.videoTrack.stop();
+      } catch {
+        // Ignore
+      }
+      this.videoTrack = null;
+    }
+  }
+
   destroy(): void {
     this.destroyed = true;
 

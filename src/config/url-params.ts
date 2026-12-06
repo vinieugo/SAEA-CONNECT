@@ -5,8 +5,12 @@ import type {
   QualityPresetId,
   RouteMatch,
   TransportMode,
+  VideoCodecPreference,
 } from '../types/portal';
 import { formatUnitLabel, sanitizeSlug } from './channels';
+
+const ACCESS_KEY_STORAGE_KEY = 'saea-portal-access-key';
+const ACTIVE_HOURS_PATTERN = /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/;
 
 function parseBooleanFlag(value: string | null, fallback = false): boolean {
   if (value === null) {
@@ -62,8 +66,52 @@ function parseFitMode(value: string | null): FitMode {
   return value?.trim().toLowerCase() === 'contain' ? 'contain' : 'cover';
 }
 
+function parseCodec(value: string | null): VideoCodecPreference | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (normalized === 'h264' || normalized === 'vp8' || normalized === 'vp9') {
+    return normalized;
+  }
+  return undefined;
+}
+
+function parseActiveHours(value: string | null): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || !ACTIVE_HOURS_PATTERN.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function readStoredAccessKey(): string | undefined {
+  try {
+    const stored = window.sessionStorage.getItem(ACCESS_KEY_STORAGE_KEY)?.trim();
+    return stored || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function storeSessionAccessKey(accessKey?: string): void {
+  if (!accessKey) {
+    return;
+  }
+  try {
+    window.sessionStorage.setItem(ACCESS_KEY_STORAGE_KEY, accessKey);
+  } catch {
+    // Ignore storage restrictions in hardened kiosk environments
+  }
+}
+
 export function parsePortalRoute(loc: Location): RouteMatch {
   const pathname = loc.pathname.replace(/\/+$/, '') || '/';
+
+  if (pathname === '/tela' || pathname === '/screen') {
+    return { view: 'screen' };
+  }
+  if (pathname === '/admin') {
+    return { view: 'admin' };
+  }
+
   const params = new URLSearchParams(loc.search);
 
   const hasPortalParams =
@@ -71,6 +119,10 @@ export function parsePortalRoute(loc: Location): RouteMatch {
     params.has('peer') ||
     params.has('channel') ||
     params.has('mode');
+
+  if (pathname !== '/portal' && !hasPortalParams) {
+    return { view: 'admin' };
+  }
 
   const rawUnit = params.get('unit') || 'sp-norte';
   const unit = sanitizeSlug(rawUnit, 48, 'sp-norte');
@@ -85,6 +137,7 @@ export function parsePortalRoute(loc: Location): RouteMatch {
   const channel = rawChannel ? sanitizeSlug(rawChannel, 64, '') : undefined;
 
   const mode = parseMode(params.get('mode'));
+  const accessKey = params.get('key')?.trim() || readStoredAccessKey();
 
   const config: PortalConfig = {
     unit,
@@ -96,23 +149,27 @@ export function parsePortalRoute(loc: Location): RouteMatch {
     rotateSeconds: parseNonNegativeInt(params.get('rotate'), 0, 1800),
     quality: parseQuality(params.get('quality')),
     transport: parseTransport(params.get('transport')),
+    codec: parseCodec(params.get('codec')),
+    activeHours: parseActiveHours(params.get('activeHours')),
+    presenceAdaptive: parseBooleanFlag(params.get('presence'), true),
+    pushToTalk: parseBooleanFlag(params.get('ptt'), false),
     cameraQuery: params.get('camera')?.trim() || undefined,
     autoMuteSeconds: parseNonNegativeInt(params.get('autoMute'), 0, 600),
     fitMode: parseFitMode(params.get('fit')),
     mirrorSelf: parseBooleanFlag(params.get('mirrorSelf'), false),
     kiosk: parseBooleanFlag(params.get('kiosk'), false),
-    accessKey: params.get('key')?.trim() || undefined,
+    accessKey,
     demoCamera: parseBooleanFlag(params.get('demo'), false),
   };
 
-  if (pathname === '/portal' || hasPortalParams) {
-    return { view: 'portal', config };
-  }
-
-  return { view: 'launcher', config };
+  return { view: 'portal', config };
 }
 
-export function buildPortalUrl(origin: string, config: Partial<PortalConfig>): string {
+export function buildPortalUrl(
+  origin: string,
+  config: Partial<PortalConfig>,
+  options?: { includeAccessKey?: boolean },
+): string {
   const url = new URL('/portal', origin);
   const params = url.searchParams;
 
@@ -140,6 +197,18 @@ export function buildPortalUrl(origin: string, config: Partial<PortalConfig>): s
   if (config.transport && config.transport !== 'auto') {
     params.set('transport', config.transport);
   }
+  if (config.codec && config.codec !== 'h264') {
+    params.set('codec', config.codec);
+  }
+  if (config.activeHours) {
+    params.set('activeHours', config.activeHours);
+  }
+  if (config.presenceAdaptive === false) {
+    params.set('presence', '0');
+  }
+  if (config.pushToTalk) {
+    params.set('ptt', '1');
+  }
   if (config.cameraQuery) {
     params.set('camera', config.cameraQuery);
   }
@@ -155,7 +224,7 @@ export function buildPortalUrl(origin: string, config: Partial<PortalConfig>): s
   if (config.kiosk) {
     params.set('kiosk', '1');
   }
-  if (config.accessKey) {
+  if (config.accessKey && options?.includeAccessKey !== false) {
     params.set('key', config.accessKey);
   }
   if (config.demoCamera) {

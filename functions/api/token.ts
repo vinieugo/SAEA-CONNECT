@@ -5,7 +5,9 @@ import {
   type PortalEnv,
 } from '../_lib/env';
 import { jsonResponse, readJsonBody, verifyAccessKey } from '../_lib/http';
+import { verifyDeviceCredentials } from '../_lib/kv-store';
 import { signLiveKitToken } from '../_lib/livekit-jwt';
+import { checkRateLimit, getClientIp } from '../_lib/rate-limit';
 
 interface TokenRequestBody {
   room?: string;
@@ -18,25 +20,66 @@ interface TokenRequestBody {
 
 export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
   const { request, env } = context;
-  const body = (await readJsonBody<TokenRequestBody>(request)) ?? {};
 
-  if (!verifyAccessKey(request, env, body.accessKey)) {
+  const clientIp = getClientIp(request);
+  const rate = checkRateLimit(`token:${clientIp}`, 30, 60_000);
+  if (!rate.allowed) {
+    return jsonResponse(
+      {
+        error: 'RATE_LIMITED',
+        message: 'Muitas solicitações de token em sequência. Aguarde alguns segundos.',
+      },
+      429,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+
+  const body = (await readJsonBody<TokenRequestBody>(request)) ?? {};
+  let unitSlug = sanitizeSlug(body.unit, 48, 'unidade');
+
+  const deviceIdHeader = request.headers.get('X-Device-Id');
+  const deviceTokenHeader = request.headers.get('X-Device-Token');
+  const verifiedDevice = await verifyDeviceCredentials(
+    env,
+    deviceIdHeader,
+    deviceTokenHeader,
+  );
+
+  if (verifiedDevice) {
+    // Dispositivo pareado fica estritamente travado à sua unidade atribuída no KV
+    unitSlug = verifiedDevice.unitId;
+  } else if (!verifyAccessKey(request, env, body.accessKey, unitSlug)) {
     return jsonResponse(
       {
         error: 'UNAUTHORIZED',
-        message: 'Chave de acesso do portal ausente ou inválida.',
+        message: `Chave de acesso ausente ou inválida para a unidade "${unitSlug}".`,
       },
       401,
     );
   }
 
   const room = sanitizeSlug(body.room, 96, 'portal-principal');
-  const identity = sanitizeSlug(body.unit, 64, 'unidade');
+  if (!room.startsWith('portal-')) {
+    return jsonResponse(
+      {
+        error: 'INVALID_ROOM',
+        message: 'Nome de sala inválido para o Portal Escolar.',
+      },
+      400,
+    );
+  }
+
+  const sessionSuffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+  const identity = `${unitSlug}#${sessionSuffix}`;
   const displayName =
     typeof body.name === 'string' && body.name.trim()
       ? body.name.trim().slice(0, 80)
-      : identity;
-  const metadata = typeof body.metadata === 'string' ? body.metadata.slice(0, 512) : '';
+      : unitSlug;
+
+  const metadata = JSON.stringify({
+    unit: unitSlug,
+    extra: typeof body.metadata === 'string' ? body.metadata.slice(0, 200) : '',
+  });
 
   const requestedTransport = body.transport?.trim().toLowerCase();
   const activeTransport =
@@ -65,7 +108,8 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
       identity,
       name: displayName,
       metadata,
-      ttlSeconds: 6 * 3600,
+      attributes: { unit: unitSlug },
+      ttlSeconds: 2 * 3600,
     });
 
     return jsonResponse({
@@ -73,6 +117,7 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
       url: env.LIVEKIT_URL!.trim(),
       token,
       room,
+      unit: unitSlug,
       identity,
       expiresAt,
     });
@@ -82,6 +127,7 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
     provider: activeTransport,
     token: null,
     room,
+    unit: unitSlug,
     identity,
     message:
       activeTransport === 'cloudflare'

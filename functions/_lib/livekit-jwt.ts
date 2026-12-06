@@ -5,6 +5,7 @@ export interface LiveKitTokenParams {
   identity: string;
   name?: string;
   metadata?: string;
+  attributes?: Record<string, string>;
   ttlSeconds?: number;
 }
 
@@ -28,7 +29,7 @@ export async function signLiveKitToken(params: LiveKitTokenParams): Promise<{
   token: string;
   expiresAt: number;
 }> {
-  const ttlSeconds = params.ttlSeconds ?? 6 * 3600;
+  const ttlSeconds = params.ttlSeconds ?? 2 * 3600;
   const now = Math.floor(Date.now() / 1000);
   const expiresAt = now + ttlSeconds;
 
@@ -37,7 +38,7 @@ export async function signLiveKitToken(params: LiveKitTokenParams): Promise<{
     typ: 'JWT',
   };
 
-  const payload = {
+  const payload: Record<string, unknown> = {
     iss: params.apiKey,
     sub: params.identity,
     name: params.name ?? params.identity,
@@ -53,6 +54,10 @@ export async function signLiveKitToken(params: LiveKitTokenParams): Promise<{
       canPublishData: true,
     },
   };
+
+  if (params.attributes && Object.keys(params.attributes).length > 0) {
+    payload.attributes = params.attributes;
+  }
 
   const encodedHeader = base64UrlEncode(utf8ToBytes(JSON.stringify(header)));
   const encodedPayload = base64UrlEncode(utf8ToBytes(JSON.stringify(payload)));

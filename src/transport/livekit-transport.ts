@@ -1,12 +1,18 @@
 import {
   ConnectionQuality,
+  DisconnectReason,
+  LocalVideoTrack,
   Room,
   RoomEvent,
   Track,
   VideoPresets,
+  VideoQuality,
   type LocalTrackPublication,
+  type Participant,
+  type RemoteAudioTrack,
   type RemoteParticipant,
   type RemoteTrackPublication,
+  type RemoteVideoTrack,
   type VideoPreset,
 } from 'livekit-client';
 import type { QualityPreset, SimulcastLayerKey } from '../config/presets';
@@ -14,7 +20,9 @@ import { StatsCollector } from '../diagnostics/stats-collector';
 import type {
   DiagnosticsSnapshot,
   PortalConfig,
+  PortalSignal,
   RemotePeerFeed,
+  VideoCodecPreference,
 } from '../types/portal';
 import type {
   PortalTransport,
@@ -26,6 +34,7 @@ interface TokenApiResponse {
   provider: string;
   url?: string;
   token?: string | null;
+  expiresAt?: number;
   message?: string;
   error?: string;
 }
@@ -36,17 +45,35 @@ const SIMULCAST_MAP: Record<SimulcastLayerKey, VideoPreset> = {
   h1080: VideoPresets.h1080,
 };
 
+const SIGNAL_TOPIC = 'saea-portal';
+
 export class LiveKitTransport implements PortalTransport {
   readonly kind = 'livekit' as const;
 
   private readonly events: TransportEvents;
   private readonly statsCollector = new StatsCollector();
+  private readonly attachedVideo = new Map<
+    string,
+    { track: RemoteVideoTrack; el: HTMLVideoElement }
+  >();
+  private readonly attachedAudio = new Map<
+    string,
+    { track: RemoteAudioTrack; el: HTMLAudioElement }
+  >();
+  private readonly activeSpeakerIds = new Set<string>();
+  private readonly peerStreamCache = new Map<string, { sig: string; stream: MediaStream | null }>();
+  private readonly textDecoder = new TextDecoder();
+  private readonly textEncoder = new TextEncoder();
 
   private room: Room | null = null;
   private config: PortalConfig | null = null;
   private videoPub: LocalTrackPublication | null = null;
   private currentVideoTrack: MediaStreamTrack | null = null;
   private currentAudioTrack: MediaStreamTrack | null = null;
+  private preferredCodec: VideoCodecPreference = 'h264';
+  private emptyRoomTimer: number | null = null;
+  private privacyPaused = false;
+  private ambientMode = false;
   private manualDisconnect = false;
 
   constructor(events: TransportEvents) {
@@ -58,6 +85,7 @@ export class LiveKitTransport implements PortalTransport {
 
     this.manualDisconnect = false;
     this.config = input.config;
+    this.preferredCodec = input.config.codec ?? 'h264';
     this.events.onStatusChange('connecting', 'Solicitando credenciais do SFU...');
 
     const tokenResp = await fetch('/api/token', {
@@ -65,6 +93,12 @@ export class LiveKitTransport implements PortalTransport {
       headers: {
         'Content-Type': 'application/json',
         ...(input.config.accessKey ? { 'X-Portal-Key': input.config.accessKey } : {}),
+        ...(input.config.deviceId && input.config.deviceToken
+          ? {
+              'X-Device-Id': input.config.deviceId,
+              'X-Device-Token': input.config.deviceToken,
+            }
+          : {}),
       },
       body: JSON.stringify({
         room: input.roomName,
@@ -88,7 +122,9 @@ export class LiveKitTransport implements PortalTransport {
       stopLocalTrackOnUnpublish: false,
       publishDefaults: {
         simulcast: true,
-        videoCodec: 'vp8',
+        videoCodec: this.preferredCodec,
+        backupCodec:
+          this.preferredCodec === 'vp8' ? false : { codec: 'vp8' },
         dtx: true,
       },
     });
@@ -99,17 +135,27 @@ export class LiveKitTransport implements PortalTransport {
     this.events.onStatusChange('connecting', 'Conectando ao SFU em tempo real...');
     await room.connect(data.url, data.token);
 
-    await this.publishVideoTrack(input.videoTrack, input.preset);
+    await this.publishVideoTrack(input.videoTrack, input.preset, {
+      isSimulated: input.isSimulatedCamera,
+    });
     if (input.audioTrack) {
       await this.setAudioTrack(input.audioTrack);
     }
 
     this.events.onStatusChange('connected', 'Conectado ao SFU');
+    this.syncEmptyRoomUpstream();
     this.emitPeers();
   }
 
   async disconnect(): Promise<void> {
     this.manualDisconnect = true;
+    this.clearEmptyRoomTimer();
+    this.detachAllAttachedMedia();
+    this.activeSpeakerIds.clear();
+    this.peerStreamCache.clear();
+    this.privacyPaused = false;
+    this.ambientMode = false;
+
     const room = this.room;
     this.room = null;
     this.videoPub = null;
@@ -128,9 +174,51 @@ export class LiveKitTransport implements PortalTransport {
     this.emitPeers();
   }
 
-  async publishVideoTrack(track: MediaStreamTrack, preset: QualityPreset): Promise<void> {
+  async publishVideoTrack(
+    track: MediaStreamTrack | null,
+    preset: QualityPreset,
+    options?: { isSimulated?: boolean },
+  ): Promise<void> {
     if (!this.room) {
       return;
+    }
+
+    const skipSimulatedUpload = Boolean(options?.isSimulated && !this.config?.demoCamera);
+    if (!track || skipSimulatedUpload) {
+      if (this.currentVideoTrack) {
+        try {
+          await this.room.localParticipant.unpublishTrack(this.currentVideoTrack, false);
+        } catch {
+          // Ignore
+        }
+        this.videoPub = null;
+        this.currentVideoTrack = null;
+      }
+      try {
+        await this.room.localParticipant.setAttributes({
+          unit: this.config?.unit ?? 'unidade',
+          camera: 'offline',
+        });
+      } catch {
+        // Ignore if attributes update is not permitted by token
+      }
+      return;
+    }
+
+    const existingPub = this.videoPub;
+    const existingLocalTrack = existingPub?.track;
+
+    if (existingLocalTrack instanceof LocalVideoTrack && !existingLocalTrack.isStopped) {
+      try {
+        if (this.currentVideoTrack !== track) {
+          await existingLocalTrack.replaceTrack(track, false);
+          this.currentVideoTrack = track;
+        }
+        await this.applyLocalSenderPreset(existingLocalTrack, preset);
+        return;
+      } catch {
+        // Fallback to clean unpublish + publish if driver/track swap fails
+      }
     }
 
     if (this.currentVideoTrack && this.currentVideoTrack !== track) {
@@ -147,7 +235,8 @@ export class LiveKitTransport implements PortalTransport {
       name: 'camera',
       source: Track.Source.Camera,
       simulcast: true,
-      videoCodec: 'vp8',
+      videoCodec: this.preferredCodec,
+      backupCodec: this.preferredCodec === 'vp8' ? false : { codec: 'vp8' },
       videoEncoding: {
         maxBitrate: preset.maxBitrate,
         maxFramerate: preset.frameRate,
@@ -155,6 +244,14 @@ export class LiveKitTransport implements PortalTransport {
       videoSimulcastLayers: layers,
     });
     this.currentVideoTrack = track;
+    try {
+      await this.room.localParticipant.setAttributes({
+        unit: this.config?.unit ?? 'unidade',
+        camera: 'live',
+      });
+    } catch {
+      // Ignore if attributes update is not permitted
+    }
   }
 
   async setAudioTrack(track: MediaStreamTrack | null): Promise<void> {
@@ -179,6 +276,153 @@ export class LiveKitTransport implements PortalTransport {
       });
       this.currentAudioTrack = track;
     }
+  }
+
+  attachPeerMedia(
+    peerId: string,
+    videoEl: HTMLVideoElement,
+    audioEl: HTMLAudioElement,
+  ): boolean {
+    if (!this.room) {
+      return false;
+    }
+
+    const participant = this.findRemoteParticipant(peerId);
+    if (!participant) {
+      return false;
+    }
+
+    let remoteVideo: RemoteVideoTrack | null = null;
+    let remoteAudio: RemoteAudioTrack | null = null;
+
+    for (const pub of participant.trackPublications.values()) {
+      const typedPub = pub as RemoteTrackPublication;
+      if (typedPub.kind === Track.Kind.Video && typedPub.track && !typedPub.isMuted) {
+        remoteVideo = typedPub.track as RemoteVideoTrack;
+      }
+      if (typedPub.kind === Track.Kind.Audio && typedPub.track) {
+        remoteAudio = typedPub.track as RemoteAudioTrack;
+      }
+    }
+
+    const prevVideo = this.attachedVideo.get(peerId);
+    if (prevVideo && (prevVideo.track !== remoteVideo || prevVideo.el !== videoEl)) {
+      try {
+        prevVideo.track.detach(prevVideo.el);
+      } catch {
+        // Ignore
+      }
+      this.attachedVideo.delete(peerId);
+    }
+
+    if (remoteVideo) {
+      const current = this.attachedVideo.get(peerId);
+      if (!current || current.track !== remoteVideo || current.el !== videoEl) {
+        remoteVideo.attach(videoEl);
+        this.attachedVideo.set(peerId, { track: remoteVideo, el: videoEl });
+      }
+    }
+
+    const prevAudio = this.attachedAudio.get(peerId);
+    if (prevAudio && (prevAudio.track !== remoteAudio || prevAudio.el !== audioEl)) {
+      try {
+        prevAudio.track.detach(prevAudio.el);
+      } catch {
+        // Ignore
+      }
+      this.attachedAudio.delete(peerId);
+    }
+
+    if (remoteAudio) {
+      const current = this.attachedAudio.get(peerId);
+      if (!current || current.track !== remoteAudio || current.el !== audioEl) {
+        remoteAudio.attach(audioEl);
+        this.attachedAudio.set(peerId, { track: remoteAudio, el: audioEl });
+      }
+    }
+
+    return true;
+  }
+
+  detachPeerMedia(
+    peerId: string,
+    videoEl: HTMLVideoElement,
+    audioEl: HTMLAudioElement,
+  ): void {
+    const prevVideo = this.attachedVideo.get(peerId);
+    if (prevVideo) {
+      try {
+        prevVideo.track.detach(videoEl);
+      } catch {
+        // Ignore
+      }
+      this.attachedVideo.delete(peerId);
+    }
+
+    const prevAudio = this.attachedAudio.get(peerId);
+    if (prevAudio) {
+      try {
+        prevAudio.track.detach(audioEl);
+      } catch {
+        // Ignore
+      }
+      this.attachedAudio.delete(peerId);
+    }
+  }
+
+  setPeerVideoVisible(peerId: string, visible: boolean): void {
+    const participant = this.findRemoteParticipant(peerId);
+    if (!participant) {
+      return;
+    }
+    for (const pub of participant.trackPublications.values()) {
+      const typedPub = pub as RemoteTrackPublication;
+      if (typedPub.kind === Track.Kind.Video) {
+        typedPub.setEnabled(visible);
+        if (visible) {
+          typedPub.setVideoQuality(VideoQuality.HIGH);
+        } else {
+          typedPub.setVideoQuality(VideoQuality.LOW);
+        }
+      }
+    }
+  }
+
+  async setPrivacyPaused(paused: boolean): Promise<void> {
+    this.privacyPaused = paused;
+    const localTrack = this.videoPub?.track;
+    if (!(localTrack instanceof LocalVideoTrack) || localTrack.isStopped) {
+      return;
+    }
+    try {
+      if (paused) {
+        await localTrack.pauseUpstream();
+      } else if (this.room && this.room.remoteParticipants.size > 0) {
+        await localTrack.resumeUpstream();
+      }
+    } catch {
+      // Ignore transient pause/resume errors
+    }
+  }
+
+  async setAmbientMode(ambient: boolean, preset: QualityPreset): Promise<void> {
+    this.ambientMode = ambient;
+    const localTrack = this.videoPub?.track;
+    if (!(localTrack instanceof LocalVideoTrack) || localTrack.isStopped) {
+      return;
+    }
+    await this.applyLocalSenderPreset(localTrack, preset, ambient);
+  }
+
+  async sendSignal(signal: PortalSignal): Promise<void> {
+    if (!this.room) {
+      return;
+    }
+    const payload = this.textEncoder.encode(JSON.stringify(signal));
+    await this.room.localParticipant.publishData(payload, {
+      reliable: true,
+      topic: SIGNAL_TOPIC,
+    });
   }
 
   async collectStats(): Promise<Partial<DiagnosticsSnapshot>> {
@@ -223,19 +467,28 @@ export class LiveKitTransport implements PortalTransport {
     }
 
     const feeds: RemotePeerFeed[] = [];
+    const localUnit = this.config?.unit?.toLowerCase();
     const targetPeer =
       this.config?.mode === 'mirror' ? this.config.peer?.toLowerCase() : undefined;
 
     for (const participant of this.room.remoteParticipants.values()) {
-      if (targetPeer && participant.identity.toLowerCase() !== targetPeer) {
+      const unitSlug = this.extractUnitSlug(participant);
+      if (localUnit && unitSlug === localUnit) {
+        continue;
+      }
+      if (targetPeer && unitSlug !== targetPeer) {
         continue;
       }
       feeds.push(this.mapParticipant(participant));
     }
 
-    // Se modo mirror não achou exatamente o slug do peer (ex.: nomes customizados), mostra todos os remotos na sala
+    // Se modo mirror não achou exatamente o slug do peer (ex.: nomes customizados), mostra remotos de outras unidades
     if (feeds.length === 0 && targetPeer) {
       for (const participant of this.room.remoteParticipants.values()) {
+        const unitSlug = this.extractUnitSlug(participant);
+        if (localUnit && unitSlug === localUnit) {
+          continue;
+        }
         feeds.push(this.mapParticipant(participant));
       }
     }
@@ -258,21 +511,215 @@ export class LiveKitTransport implements PortalTransport {
       this.emitPeers();
     });
 
-    room.on(RoomEvent.Disconnected, () => {
+    room.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
       if (!this.manualDisconnect) {
-        this.events.onStatusChange('reconnecting', 'Sessão encerrada pelo servidor');
-        this.events.onError('Conexão com o LiveKit foi interrompida.');
+        if (reason === DisconnectReason.DUPLICATE_IDENTITY) {
+          const unitLabel = this.config?.unit ?? 'atual';
+          this.events.onStatusChange(
+            'error',
+            `Outra aba ou dispositivo conectou como "${unitLabel}". Abra a outra tela com outra unidade (ex.: rj-sul) ou pressione R para assumir.`,
+          );
+        } else {
+          this.events.onStatusChange('reconnecting', 'Sessão encerrada pelo servidor');
+          this.events.onError('Conexão com o LiveKit foi interrompida.');
+        }
       }
       this.emitPeers();
     });
 
-    room.on(RoomEvent.ParticipantConnected, () => this.emitPeers());
-    room.on(RoomEvent.ParticipantDisconnected, () => this.emitPeers());
+    room.on(RoomEvent.ParticipantConnected, () => {
+      this.syncEmptyRoomUpstream();
+      this.emitPeers();
+    });
+    room.on(RoomEvent.ParticipantDisconnected, (participant: RemoteParticipant) => {
+      this.peerStreamCache.delete(participant.identity);
+      this.syncEmptyRoomUpstream();
+      this.emitPeers();
+    });
     room.on(RoomEvent.TrackSubscribed, () => this.emitPeers());
     room.on(RoomEvent.TrackUnsubscribed, () => this.emitPeers());
     room.on(RoomEvent.TrackMuted, () => this.emitPeers());
     room.on(RoomEvent.TrackUnmuted, () => this.emitPeers());
     room.on(RoomEvent.ConnectionQualityChanged, () => this.emitPeers());
+
+    room.on(RoomEvent.ActiveSpeakersChanged, (speakers: Participant[]) => {
+      this.activeSpeakerIds.clear();
+      for (const speaker of speakers) {
+        this.activeSpeakerIds.add(speaker.identity);
+      }
+      this.emitPeers();
+    });
+
+    room.on(RoomEvent.DataReceived, (payload: Uint8Array, participant, _kind, topic) => {
+      if (topic && topic !== SIGNAL_TOPIC) {
+        return;
+      }
+      if (participant && this.room && participant.identity === this.room.localParticipant.identity) {
+        return;
+      }
+      try {
+        const parsed = JSON.parse(this.textDecoder.decode(payload)) as Partial<PortalSignal>;
+        if (!parsed || typeof parsed.fromName !== 'string') {
+          return;
+        }
+        const fromUnit = parsed.fromUnit || (participant ? this.extractUnitSlug(participant) : 'unidade');
+        const sentAt = typeof parsed.sentAt === 'number' ? parsed.sentAt : Date.now();
+        if (parsed.type === 'wave') {
+          this.events.onSignal?.({
+            type: 'wave',
+            fromUnit,
+            fromName: parsed.fromName,
+            sentAt,
+          });
+        } else if (parsed.type === 'presence' && typeof parsed.present === 'boolean') {
+          this.events.onSignal?.({
+            type: 'presence',
+            fromUnit,
+            fromName: parsed.fromName,
+            present: parsed.present,
+            sentAt,
+          });
+        } else if (
+          parsed.type === 'reaction' &&
+          (parsed.emoji === '👋' ||
+            parsed.emoji === '❤️' ||
+            parsed.emoji === '⭐' ||
+            parsed.emoji === '😂')
+        ) {
+          this.events.onSignal?.({
+            type: 'reaction',
+            emoji: parsed.emoji,
+            fromUnit,
+            fromName: parsed.fromName,
+            sentAt,
+          });
+        }
+      } catch {
+        // Ignore malformed data packets
+      }
+    });
+  }
+
+  private async applyLocalSenderPreset(
+    localTrack: LocalVideoTrack,
+    preset: QualityPreset,
+    ambient = this.ambientMode,
+  ): Promise<void> {
+    const sender = localTrack.sender;
+    if (!sender) {
+      return;
+    }
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      const primary = params.encodings[params.encodings.length - 1];
+      if (ambient) {
+        primary.maxBitrate = 250_000;
+        primary.maxFramerate = 5;
+        primary.scaleResolutionDownBy = 2;
+      } else {
+        primary.maxBitrate = preset.maxBitrate;
+        primary.maxFramerate = preset.frameRate;
+        primary.scaleResolutionDownBy = 1;
+      }
+      await sender.setParameters(params);
+    } catch {
+      // Ignore if driver restricts dynamic encoding update
+    }
+  }
+
+  private syncEmptyRoomUpstream(): void {
+    this.clearEmptyRoomTimer();
+    if (!this.room || this.privacyPaused) {
+      return;
+    }
+
+    const localTrack = this.videoPub?.track;
+    if (!(localTrack instanceof LocalVideoTrack) || localTrack.isStopped) {
+      return;
+    }
+
+    if (this.room.remoteParticipants.size > 0) {
+      if (localTrack.isUpstreamPaused) {
+        void localTrack.resumeUpstream().catch(() => {});
+      }
+      return;
+    }
+
+    // Pausa envio de vídeo se a sala ficar vazia por >12s, economizando upload/CPU
+    this.emptyRoomTimer = window.setTimeout(() => {
+      this.emptyRoomTimer = null;
+      if (
+        !this.manualDisconnect &&
+        !this.privacyPaused &&
+        this.room &&
+        this.room.remoteParticipants.size === 0
+      ) {
+        const current = this.videoPub?.track;
+        if (current instanceof LocalVideoTrack && !current.isStopped && !current.isUpstreamPaused) {
+          void current.pauseUpstream().catch(() => {});
+        }
+      }
+    }, 12_000);
+  }
+
+  private clearEmptyRoomTimer(): void {
+    if (this.emptyRoomTimer !== null) {
+      window.clearTimeout(this.emptyRoomTimer);
+      this.emptyRoomTimer = null;
+    }
+  }
+
+  private extractUnitSlug(participant: RemoteParticipant): string {
+    const attrUnit = participant.attributes?.unit?.trim().toLowerCase();
+    if (attrUnit) {
+      return attrUnit;
+    }
+    if (participant.metadata) {
+      try {
+        const parsed = JSON.parse(participant.metadata) as { unit?: unknown };
+        if (typeof parsed.unit === 'string' && parsed.unit.trim()) {
+          return parsed.unit.trim().toLowerCase();
+        }
+      } catch {
+        // Ignore non-JSON metadata
+      }
+    }
+    return participant.identity.split('#')[0].trim().toLowerCase();
+  }
+
+  private findRemoteParticipant(peerId: string): RemoteParticipant | null {
+    if (!this.room) {
+      return null;
+    }
+    for (const participant of this.room.remoteParticipants.values()) {
+      if (participant.identity === peerId) {
+        return participant;
+      }
+    }
+    return null;
+  }
+
+  private detachAllAttachedMedia(): void {
+    for (const entry of this.attachedVideo.values()) {
+      try {
+        entry.track.detach(entry.el);
+      } catch {
+        // Ignore
+      }
+    }
+    this.attachedVideo.clear();
+
+    for (const entry of this.attachedAudio.values()) {
+      try {
+        entry.track.detach(entry.el);
+      } catch {
+        // Ignore
+      }
+    }
+    this.attachedAudio.clear();
   }
 
   private mapParticipant(participant: RemoteParticipant): RemotePeerFeed {
@@ -291,23 +738,33 @@ export class LiveKitTransport implements PortalTransport {
       }
     }
 
-    const tracks: MediaStreamTrack[] = [];
-    if (videoTrack) {
-      tracks.push(videoTrack);
-    }
-    if (audioTrack) {
-      tracks.push(audioTrack);
+    const sig = `${videoTrack?.id ?? 'none'}:${audioTrack?.id ?? 'none'}`;
+    const cached = this.peerStreamCache.get(participant.identity);
+    let stream: MediaStream | null;
+    if (cached && cached.sig === sig) {
+      stream = cached.stream;
+    } else {
+      const tracks: MediaStreamTrack[] = [];
+      if (videoTrack) {
+        tracks.push(videoTrack);
+      }
+      if (audioTrack) {
+        tracks.push(audioTrack);
+      }
+      stream = tracks.length > 0 ? new MediaStream(tracks) : null;
+      this.peerStreamCache.set(participant.identity, { sig, stream });
     }
 
     return {
       id: participant.identity,
       name: participant.name || participant.identity,
-      stream: tracks.length > 0 ? new MediaStream(tracks) : null,
+      stream,
       videoTrack,
       audioTrack,
       hasVideo: Boolean(videoTrack),
       hasAudio: Boolean(audioTrack),
       audioMuted,
+      isSpeaking: this.activeSpeakerIds.has(participant.identity),
       connectionQuality: this.mapQuality(participant.connectionQuality),
       lastSeenAt: Date.now(),
     };

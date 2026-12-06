@@ -1,0 +1,404 @@
+import {
+  clearDeviceCredentials,
+  getDeviceCredentials,
+  saveDeviceCredentials,
+  type DeviceCredentials,
+} from '../config/device-storage';
+import type { PortalConfig, QualityPresetId } from '../types/portal';
+import { ICONS } from './icons';
+import { PortalView } from './portal-view';
+
+interface RemoteDeviceConfig {
+  deviceId: string;
+  label: string;
+  unitId: string;
+  unitName: string;
+  mode: 'mirror' | 'grid';
+  peerUnitId?: string;
+  peerName?: string;
+  channel?: string;
+  rotateSeconds: number;
+  quality: QualityPresetId;
+  activeHours?: string;
+  pushToTalk?: boolean;
+  configVersion: number;
+}
+
+export class ScreenView {
+  private readonly host: HTMLElement;
+  private portalView: PortalView | null = null;
+  private portalMountEl: HTMLElement | null = null;
+  private pollTimer: number | null = null;
+  private syncTimer: number | null = null;
+  private holdTimer: number | null = null;
+  private currentConfigVersion = 0;
+  private currentDeviceId = '';
+  private destroyed = false;
+
+  constructor(host: HTMLElement) {
+    this.host = host;
+  }
+
+  async mount(): Promise<void> {
+    const creds = getDeviceCredentials();
+    if (!creds) {
+      await this.startPairingFlow();
+      return;
+    }
+
+    const remote = await this.fetchDeviceConfig(creds);
+    if (this.destroyed) {
+      return;
+    }
+
+    if (remote === 'unauthorized') {
+      clearDeviceCredentials();
+      await this.startPairingFlow('Esta tela foi desvinculada pelo administrador. Gere um novo pareamento.');
+      return;
+    }
+
+    if (!remote) {
+      this.renderOfflineRetry(creds);
+      return;
+    }
+
+    await this.launchManagedPortal(creds, remote);
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.clearTimers();
+    this.portalView?.destroy();
+    this.portalView = null;
+  }
+
+  private clearTimers(): void {
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.syncTimer !== null) {
+      window.clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    if (this.holdTimer !== null) {
+      window.clearTimeout(this.holdTimer);
+      this.holdTimer = null;
+    }
+  }
+
+  private async startPairingFlow(notice?: string): Promise<void> {
+    this.clearTimers();
+    this.portalView?.destroy();
+    this.portalView = null;
+
+    this.host.innerHTML = '';
+
+    const page = document.createElement('main');
+    page.className = 'pairing-page';
+
+    const card = document.createElement('section');
+    card.className = 'pairing-card';
+
+    const badge = document.createElement('div');
+    badge.className = 'launcher-brand';
+    badge.textContent = 'Portal Escolar SAEA · Pareamento de Tela';
+
+    const title = document.createElement('h1');
+    title.textContent = 'Vincular esta tela';
+
+    const subtitle = document.createElement('p');
+    subtitle.textContent =
+      notice ||
+      'Abra o painel administrativo no seu celular ou computador, digite o código abaixo e escolha a unidade escolar desta tela.';
+
+    const codeBox = document.createElement('div');
+    codeBox.className = 'pairing-code-box';
+    codeBox.textContent = '···-···';
+
+    const statusLine = document.createElement('div');
+    statusLine.className = 'pairing-status';
+    statusLine.textContent = 'Gerando código seguro...';
+
+    const actions = document.createElement('div');
+    actions.className = 'pairing-actions';
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'btn btn-sm';
+    refreshBtn.innerHTML = `${ICONS.refresh}<span>Gerar novo código</span>`;
+    refreshBtn.addEventListener('click', () => {
+      void this.startPairingFlow();
+    });
+
+    const adminLink = document.createElement('a');
+    adminLink.className = 'btn btn-sm';
+    adminLink.href = '/';
+    adminLink.textContent = 'Abrir Painel Admin';
+
+    actions.append(refreshBtn, adminLink);
+    card.append(badge, title, subtitle, codeBox, statusLine, actions);
+    page.appendChild(card);
+    this.host.appendChild(page);
+
+    try {
+      const resp = await fetch('/api/device/pair', { method: 'POST' });
+      const data = (await resp.json()) as {
+        code?: string;
+        deviceId?: string;
+        message?: string;
+      };
+      if (!resp.ok || !data.code || !data.deviceId) {
+        statusLine.textContent =
+          data.message || 'Não foi possível gerar o código de pareamento.';
+        return;
+      }
+
+      const code = data.code;
+      const deviceId = data.deviceId;
+      codeBox.textContent = code;
+      statusLine.textContent = `Aguardando aprovação em ${window.location.origin}...`;
+
+      this.pollTimer = window.setInterval(async () => {
+        if (this.destroyed) {
+          return;
+        }
+        try {
+          const check = await fetch(
+            `/api/device/pair?code=${encodeURIComponent(code)}&deviceId=${encodeURIComponent(deviceId)}`,
+            { cache: 'no-store' },
+          );
+          if (check.status === 404) {
+            this.clearTimers();
+            statusLine.textContent = 'Código expirado. Clique em "Gerar novo código".';
+            return;
+          }
+          const payload = (await check.json()) as {
+            status?: string;
+            deviceId?: string;
+            deviceToken?: string;
+          };
+          if (payload.status === 'approved' && payload.deviceId && payload.deviceToken) {
+            this.clearTimers();
+            const creds: DeviceCredentials = {
+              deviceId: payload.deviceId,
+              deviceToken: payload.deviceToken,
+            };
+            saveDeviceCredentials(creds);
+            statusLine.textContent = 'Tela aprovada! Iniciando portal...';
+            const remote = await this.fetchDeviceConfig(creds);
+            if (remote && remote !== 'unauthorized') {
+              await this.launchManagedPortal(creds, remote);
+            }
+          }
+        } catch {
+          // Retry on next tick
+        }
+      }, 3000);
+    } catch {
+      statusLine.textContent = 'Sem conexão com o servidor. Verifique a internet e tente novamente.';
+    }
+  }
+
+  private renderOfflineRetry(creds: DeviceCredentials): void {
+    this.host.innerHTML = '';
+    const page = document.createElement('main');
+    page.className = 'pairing-page';
+    const card = document.createElement('section');
+    card.className = 'pairing-card';
+    card.innerHTML = `<div class="launcher-brand">Portal Escolar SAEA</div><h1>Sem conexão com o servidor</h1><p>Esta tela já está vinculada (${creds.deviceId}). Tentando reconectar automaticamente...</p>`;
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'btn btn-primary';
+    retryBtn.textContent = 'Tentar agora';
+    retryBtn.addEventListener('click', () => {
+      void this.mount();
+    });
+    card.appendChild(retryBtn);
+    page.appendChild(card);
+    this.host.appendChild(page);
+
+    this.syncTimer = window.setInterval(() => {
+      if (!this.destroyed) {
+        void this.mount();
+      }
+    }, 10_000);
+  }
+
+  private async fetchDeviceConfig(
+    creds: DeviceCredentials,
+  ): Promise<RemoteDeviceConfig | 'unauthorized' | null> {
+    try {
+      const resp = await fetch('/api/device/config', {
+        headers: {
+          'X-Device-Id': creds.deviceId,
+          'X-Device-Token': creds.deviceToken,
+          Accept: 'application/json',
+        },
+        cache: 'no-store',
+      });
+      if (resp.status === 401) {
+        return 'unauthorized';
+      }
+      if (!resp.ok) {
+        return null;
+      }
+      return (await resp.json()) as RemoteDeviceConfig;
+    } catch {
+      return null;
+    }
+  }
+
+  private async launchManagedPortal(
+    creds: DeviceCredentials,
+    remote: RemoteDeviceConfig,
+  ): Promise<void> {
+    this.clearTimers();
+    this.portalView?.destroy();
+    this.portalView = null;
+
+    this.currentConfigVersion = remote.configVersion;
+    this.currentDeviceId = creds.deviceId;
+    this.host.innerHTML = '';
+
+    this.portalMountEl = document.createElement('div');
+    this.portalMountEl.style.width = '100%';
+    this.portalMountEl.style.height = '100%';
+    this.host.appendChild(this.portalMountEl);
+
+    // Zona oculta de gesto de 4s no canto superior esquerdo (Menu Técnico Admin para APK/Kiosk)
+    const adminZone = document.createElement('div');
+    adminZone.className = 'screen-admin-zone';
+    adminZone.title = 'Segure 4s para menu do administrador';
+    const cancelHold = () => {
+      if (this.holdTimer !== null) {
+        window.clearTimeout(this.holdTimer);
+        this.holdTimer = null;
+      }
+    };
+    adminZone.addEventListener('pointerdown', () => {
+      cancelHold();
+      this.holdTimer = window.setTimeout(() => {
+        this.holdTimer = null;
+        this.openTechAdminModal();
+      }, 4000);
+    });
+    adminZone.addEventListener('pointerup', cancelHold);
+    adminZone.addEventListener('pointercancel', cancelHold);
+    adminZone.addEventListener('pointerleave', cancelHold);
+    this.host.appendChild(adminZone);
+
+    const portalConfig: PortalConfig = {
+      unit: remote.unitId,
+      unitName: remote.unitName || remote.unitId,
+      peer: undefined,
+      peerName: undefined,
+      channel: remote.channel || 'rede-saea',
+      mode: 'grid',
+      rotateSeconds: 0,
+      quality: remote.quality,
+      transport: 'auto',
+      activeHours: remote.activeHours,
+      pushToTalk: Boolean(remote.pushToTalk),
+      presenceAdaptive: true,
+      autoMuteSeconds: 0,
+      fitMode: 'cover',
+      mirrorSelf: false,
+      kiosk: true,
+      demoCamera: false,
+      deviceId: creds.deviceId,
+      deviceToken: creds.deviceToken,
+    };
+
+    this.portalView = new PortalView(this.portalMountEl, portalConfig);
+    await this.portalView.mount();
+
+    // Sincronização remota a cada 20s (heartbeat + aplica alterações do /admin + detecta revogação)
+    this.syncTimer = window.setInterval(async () => {
+      if (this.destroyed) {
+        return;
+      }
+      const next = await this.fetchDeviceConfig(creds);
+      if (this.destroyed) {
+        return;
+      }
+      if (next === 'unauthorized') {
+        clearDeviceCredentials();
+        await this.startPairingFlow('Acesso desta tela foi revogado pelo administrador.');
+        return;
+      }
+      if (next && next.configVersion !== this.currentConfigVersion) {
+        await this.launchManagedPortal(creds, next);
+      }
+    }, 20_000);
+  }
+
+  private openTechAdminModal(): void {
+    const existing = this.host.querySelector('.screen-tech-overlay');
+    if (existing) {
+      return;
+    }
+
+    const overlay = document.createElement('div');
+    overlay.className = 'portal-auth-overlay is-open screen-tech-overlay';
+
+    const form = document.createElement('form');
+    form.className = 'portal-modal-card';
+    form.innerHTML = `<div class="portal-modal-icon">${ICONS.lock}</div><h2>Menu do Administrador</h2><p>ID da tela: <code>${this.currentDeviceId}</code><br/>Informe a senha de administrador para desvincular esta tela.</p>`;
+
+    const passInput = document.createElement('input');
+    passInput.type = 'password';
+    passInput.className = 'portal-auth-input';
+    passInput.placeholder = 'Senha de administrador';
+    passInput.autocomplete = 'off';
+
+    const errEl = document.createElement('div');
+    errEl.className = 'portal-auth-error';
+
+    const row = document.createElement('div');
+    row.style.display = 'flex';
+    row.style.gap = '8px';
+    row.style.width = '100%';
+
+    const unpairBtn = document.createElement('button');
+    unpairBtn.type = 'submit';
+    unpairBtn.className = 'btn btn-primary';
+    unpairBtn.style.flex = '1';
+    unpairBtn.textContent = 'Desvincular tela';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'btn';
+    closeBtn.textContent = 'Fechar';
+    closeBtn.addEventListener('click', () => overlay.remove());
+
+    row.append(unpairBtn, closeBtn);
+    form.append(passInput, errEl, row);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const key = passInput.value.trim();
+      if (!key) {
+        errEl.textContent = 'Digite a senha de administrador.';
+        return;
+      }
+      try {
+        const resp = await fetch('/api/admin/devices', {
+          headers: { 'X-Admin-Key': key },
+        });
+        if (!resp.ok) {
+          errEl.textContent = 'Senha de administrador incorreta.';
+          return;
+        }
+        overlay.remove();
+        clearDeviceCredentials();
+        await this.startPairingFlow('Tela desvinculada localmente pelo administrador.');
+      } catch {
+        errEl.textContent = 'Erro ao validar senha com o servidor.';
+      }
+    });
+
+    overlay.appendChild(form);
+    this.host.appendChild(overlay);
+    window.setTimeout(() => passInput.focus(), 50);
+  }
+}

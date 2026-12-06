@@ -1,8 +1,16 @@
 import { type PortalEnv } from '../_lib/env';
 import { jsonResponse } from '../_lib/http';
+import { listUnitsFromKv } from '../_lib/kv-store';
 
 interface ChannelCatalogPayload {
-  units: Array<{ id: string; name: string; location?: string }>;
+  units: Array<{
+    id: string;
+    name: string;
+    location?: string;
+    lat?: number;
+    lon?: number;
+    timezone?: string;
+  }>;
   channels: Array<{
     id: string;
     name: string;
@@ -14,10 +22,38 @@ interface ChannelCatalogPayload {
 
 const DEFAULT_CATALOG: ChannelCatalogPayload = {
   units: [
-    { id: 'sp-norte', name: 'Unidade SP Norte', location: 'São Paulo' },
-    { id: 'rj-sul', name: 'Unidade RJ Sul', location: 'Rio de Janeiro' },
-    { id: 'bh-centro', name: 'Unidade BH Centro', location: 'Belo Horizonte' },
-    { id: 'poa-leste', name: 'Unidade POA Leste', location: 'Porto Alegre' },
+    {
+      id: 'sp-norte',
+      name: 'Unidade SP Norte',
+      location: 'São Paulo',
+      lat: -23.5505,
+      lon: -46.6333,
+      timezone: 'America/Sao_Paulo',
+    },
+    {
+      id: 'rj-sul',
+      name: 'Unidade RJ Sul',
+      location: 'Rio de Janeiro',
+      lat: -22.9068,
+      lon: -43.1729,
+      timezone: 'America/Sao_Paulo',
+    },
+    {
+      id: 'bh-centro',
+      name: 'Unidade BH Centro',
+      location: 'Belo Horizonte',
+      lat: -19.9167,
+      lon: -43.9345,
+      timezone: 'America/Sao_Paulo',
+    },
+    {
+      id: 'poa-leste',
+      name: 'Unidade POA Leste',
+      location: 'Porto Alegre',
+      lat: -30.0346,
+      lon: -51.2177,
+      timezone: 'America/Sao_Paulo',
+    },
   ],
   channels: [
     {
@@ -50,6 +86,15 @@ const DEFAULT_CATALOG: ChannelCatalogPayload = {
  * ou Cloudflare D1 (`env.PORTAL_DB`), mantendo exatamente este contrato JSON.
  */
 export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
+  if (context.env.PORTAL_KV) {
+    const kvUnits = await listUnitsFromKv(context.env);
+    return jsonResponse({
+      source: 'kv',
+      units: kvUnits,
+      channels: DEFAULT_CATALOG.channels,
+    });
+  }
+
   const rawJson = context.env.PORTAL_CHANNELS_JSON?.trim();
 
   if (rawJson) {

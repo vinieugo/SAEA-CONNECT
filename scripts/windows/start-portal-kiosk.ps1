@@ -20,9 +20,11 @@ param(
   [string]$Camera = "Horion",
   [int]$Rotate = 0,
   [int]$AutoMute = 0,
+  [string]$ActiveHours = "",
   [string]$AccessKey = "",
   [ValidateSet("edge", "chrome")]
   [string]$Browser = "edge",
+  [int]$DailyRestartHour = -1,
   [switch]$KeepAlive
 )
 
@@ -82,11 +84,33 @@ function Build-PortalUrl {
   if ($AutoMute -gt 0) {
     $queryPairs.Add("autoMute=$AutoMute")
   }
+  if (-not [string]::IsNullOrWhiteSpace($ActiveHours)) {
+    $queryPairs.Add("activeHours=$([Uri]::EscapeDataString($ActiveHours))")
+  }
   if (-not [string]::IsNullOrWhiteSpace($AccessKey)) {
     $queryPairs.Add("key=$([Uri]::EscapeDataString($AccessKey))")
   }
 
   return "$cleanBase/portal?$($queryPairs -join '&')"
+}
+
+function Write-KioskLog {
+  param(
+    [string]$LogFile,
+    [string]$Message
+  )
+  try {
+    if (Test-Path -LiteralPath $LogFile) {
+      $info = Get-Item -LiteralPath $LogFile
+      if ($info.Length -gt 2MB) {
+        Remove-Item -LiteralPath $LogFile -Force
+      }
+    }
+    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Message"
+    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+  } catch {
+    # Ignore log write errors
+  }
 }
 
 $browserExe = Resolve-BrowserExecutable -PreferredBrowser $Browser
@@ -97,6 +121,7 @@ $profileDir = Join-Path $env:LOCALAPPDATA "SAEA-Portal-Kiosk"
 if (-not (Test-Path -LiteralPath $profileDir)) {
   New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
 }
+$logFile = Join-Path $profileDir "kiosk.log"
 
 $browserArgs = [System.Collections.Generic.List[string]]::new()
 $browserArgs.Add("--kiosk")
@@ -112,16 +137,49 @@ $browserArgs.Add("--no-first-run")
 $browserArgs.Add("--no-default-browser-check")
 $browserArgs.Add("--disable-session-crashed-bubble")
 $browserArgs.Add("--disable-infobars")
-$browserArgs.Add("--disable-features=TranslateUI")
+$browserArgs.Add("--disable-background-timer-throttling")
+$browserArgs.Add("--disable-renderer-backgrounding")
+$browserArgs.Add("--disable-features=TranslateUI,CalculateNativeWinOcclusion")
 $browserArgs.Add("--user-data-dir=`"$profileDir`"")
 
 Write-Host "[SAEA Portal] Navegador: $browserExe"
 Write-Host "[SAEA Portal] URL: $portalUrl"
+Write-KioskLog -LogFile $logFile -Message "[START] Browser=$browserExe Unit=$Unit Mode=$Mode Quality=$Quality"
+
+$lastDailyRestartDate = ""
 
 if ($KeepAlive) {
   while ($true) {
-    $proc = Start-Process -FilePath $browserExe -ArgumentList $browserArgs -PassThru -Wait
-    Write-Warning "[SAEA Portal] Navegador encerrado (codigo $($proc.ExitCode)). Reiniciando em 5 segundos..."
+    $proc = Start-Process -FilePath $browserExe -ArgumentList $browserArgs -PassThru
+
+    while (-not $proc.HasExited) {
+      $exited = $proc.WaitForExit(30000)
+      if ($exited) {
+        break
+      }
+
+      if ($DailyRestartHour -ge 0 -and $DailyRestartHour -le 23) {
+        $now = Get-Date
+        $todayKey = $now.ToString("yyyy-MM-dd")
+        if ($now.Hour -eq $DailyRestartHour -and $lastDailyRestartDate -ne $todayKey) {
+          $lastDailyRestartDate = $todayKey
+          Write-KioskLog -LogFile $logFile -Message "[DAILY_RESTART] Reinicio preventivo programado (hora $DailyRestartHour)."
+          try {
+            $proc.CloseMainWindow() | Out-Null
+            if (-not $proc.WaitForExit(5000)) {
+              $proc.Kill()
+            }
+          } catch {
+            # Ignore process stop errors
+          }
+          break
+        }
+      }
+    }
+
+    $exitCode = if ($proc.HasExited) { $proc.ExitCode } else { 0 }
+    Write-Warning "[SAEA Portal] Navegador encerrado (codigo $exitCode). Reiniciando em 5 segundos..."
+    Write-KioskLog -LogFile $logFile -Message "[EXIT] Code=$exitCode; reiniciando em 5s."
     Start-Sleep -Seconds 5
   }
 } else {

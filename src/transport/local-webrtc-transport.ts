@@ -3,6 +3,7 @@ import { StatsCollector } from '../diagnostics/stats-collector';
 import type {
   DiagnosticsSnapshot,
   PortalConfig,
+  PortalSignal,
   RemotePeerFeed,
 } from '../types/portal';
 import type {
@@ -11,7 +12,7 @@ import type {
   TransportEvents,
 } from './types';
 
-type LocalSignalMessage =
+type LocalSignalMessage = (
   | {
       type: 'announce';
       fromId: string;
@@ -47,7 +48,13 @@ type LocalSignalMessage =
   | {
       type: 'leave';
       fromId: string;
-    };
+    }
+  | {
+      type: 'portal-signal';
+      fromId: string;
+      signal: PortalSignal;
+    }
+) & { msgId?: string };
 
 interface PeerSession {
   id: string;
@@ -73,10 +80,15 @@ export class LocalWebRtcTransport implements PortalTransport {
   private readonly iceServers: RTCIceServer[];
   private readonly statsCollector = new StatsCollector();
   private readonly peers = new Map<string, PeerSession>();
+  private readonly seenMsgIds = new Set<string>();
 
   private selfId = '';
+  private roomName = '';
   private config: PortalConfig | null = null;
   private channel: BroadcastChannel | null = null;
+  private eventSource: EventSource | null = null;
+  private lanBridgeReady = false;
+  private msgSeq = 0;
   private localVideoTrack: MediaStreamTrack | null = null;
   private localAudioTrack: MediaStreamTrack | null = null;
   private currentPreset: QualityPreset | null = null;
@@ -95,6 +107,7 @@ export class LocalWebRtcTransport implements PortalTransport {
 
     this.disconnected = false;
     this.config = input.config;
+    this.roomName = input.roomName;
     this.localVideoTrack = input.videoTrack;
     this.localAudioTrack = input.audioTrack;
     this.currentPreset = input.preset;
@@ -107,18 +120,25 @@ export class LocalWebRtcTransport implements PortalTransport {
 
     this.events.onStatusChange('connecting', 'Abrindo canal WebRTC local...');
 
-    if (typeof BroadcastChannel === 'undefined') {
-      this.events.onStatusChange('error', 'BroadcastChannel indisponível neste navegador.');
-      this.events.onError('BroadcastChannel não é suportado neste navegador.');
+    if (typeof BroadcastChannel !== 'undefined') {
+      this.channel = new BroadcastChannel(`saea-portal-${input.roomName}`);
+      this.channel.onmessage = (event: MessageEvent<LocalSignalMessage>) => {
+        void this.handleSignal(event.data);
+      };
+    }
+
+    const lanConnected = await this.tryConnectLanBridge(input.roomName);
+
+    if (!this.channel && !lanConnected) {
+      this.events.onStatusChange('error', 'BroadcastChannel e ponte LAN indisponíveis.');
+      this.events.onError('Nenhum canal de sinalização local disponível neste navegador.');
       return;
     }
 
-    this.channel = new BroadcastChannel(`saea-portal-${input.roomName}`);
-    this.channel.onmessage = (event: MessageEvent<LocalSignalMessage>) => {
-      void this.handleSignal(event.data);
-    };
-
-    this.events.onStatusChange('connected', 'Canal local ativo');
+    this.events.onStatusChange(
+      'connected',
+      lanConnected ? 'Canal local + Wi-Fi ativo' : 'Canal local ativo',
+    );
 
     this.postSignal({
       type: 'announce',
@@ -168,7 +188,7 @@ export class LocalWebRtcTransport implements PortalTransport {
       this.pruneTimer = null;
     }
 
-    if (this.channel && this.selfId) {
+    if ((this.channel || this.lanBridgeReady) && this.selfId) {
       this.postSignal({ type: 'leave', fromId: this.selfId });
     }
 
@@ -176,6 +196,13 @@ export class LocalWebRtcTransport implements PortalTransport {
       this.closePeer(peerId);
     }
     this.peers.clear();
+
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+    this.lanBridgeReady = false;
+    this.seenMsgIds.clear();
 
     if (this.channel) {
       this.channel.close();
@@ -186,9 +213,16 @@ export class LocalWebRtcTransport implements PortalTransport {
     this.emitPeers();
   }
 
-  async publishVideoTrack(track: MediaStreamTrack, preset: QualityPreset): Promise<void> {
+  async publishVideoTrack(
+    track: MediaStreamTrack | null,
+    preset: QualityPreset,
+  ): Promise<void> {
     this.localVideoTrack = track;
     this.currentPreset = preset;
+
+    if (!track) {
+      return;
+    }
 
     for (const session of this.peers.values()) {
       if (session.videoSender) {
@@ -214,7 +248,7 @@ export class LocalWebRtcTransport implements PortalTransport {
       }
     }
 
-    if (this.config && this.channel) {
+    if (this.config && (this.channel || this.lanBridgeReady)) {
       this.postSignal({
         type: 'heartbeat',
         fromId: this.selfId,
@@ -223,6 +257,17 @@ export class LocalWebRtcTransport implements PortalTransport {
         audioActive: Boolean(track),
       });
     }
+  }
+
+  async sendSignal(signal: PortalSignal): Promise<void> {
+    if (this.disconnected || (!this.channel && !this.lanBridgeReady) || !this.selfId) {
+      return;
+    }
+    this.postSignal({
+      type: 'portal-signal',
+      fromId: this.selfId,
+      signal,
+    });
   }
 
   async collectStats(): Promise<Partial<DiagnosticsSnapshot>> {
@@ -257,17 +302,132 @@ export class LocalWebRtcTransport implements PortalTransport {
     return list;
   }
 
-  private postSignal(msg: LocalSignalMessage): void {
+  private async tryConnectLanBridge(roomName: string): Promise<boolean> {
+    if (typeof EventSource === 'undefined' || typeof fetch === 'undefined') {
+      return false;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1500);
     try {
-      this.channel?.postMessage(msg);
+      const probe = await fetch('/__saea_lan_signal?probe=1', {
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      if (!probe.ok || probe.headers.get('x-saea-lan-signal') !== '1') {
+        return false;
+      }
+    } catch {
+      return false;
+    } finally {
+      window.clearTimeout(timer);
+    }
+
+    if (this.disconnected) {
+      return false;
+    }
+
+    return await new Promise<boolean>((resolve) => {
+      const sseUrl = `/__saea_lan_signal?room=${encodeURIComponent(roomName)}&clientId=${encodeURIComponent(this.selfId)}`;
+      const es = new EventSource(sseUrl);
+      this.eventSource = es;
+      let settled = false;
+
+      const openTimeout = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(false);
+        }
+      }, 2500);
+
+      es.onopen = () => {
+        window.clearTimeout(openTimeout);
+        this.lanBridgeReady = true;
+        if (!settled) {
+          settled = true;
+          resolve(true);
+        }
+        if (this.config && !this.disconnected) {
+          this.postSignal({
+            type: 'announce',
+            fromId: this.selfId,
+            unit: this.config.unit,
+            unitName: this.config.unitName,
+            audioActive: Boolean(this.localAudioTrack),
+          });
+        }
+      };
+
+      es.onmessage = (event) => {
+        try {
+          const parsed = JSON.parse(String(event.data)) as LocalSignalMessage;
+          void this.handleSignal(parsed);
+        } catch {
+          // Ignore malformed LAN signal
+        }
+      };
+
+      es.onerror = () => {
+        if (this.disconnected) {
+          es.close();
+          return;
+        }
+        if (!settled) {
+          window.clearTimeout(openTimeout);
+          settled = true;
+          resolve(false);
+        }
+      };
+    });
+  }
+
+  private postSignal(msg: LocalSignalMessage): void {
+    const stamped: LocalSignalMessage = msg.msgId
+      ? msg
+      : { ...msg, msgId: `${this.selfId}-${++this.msgSeq}` };
+
+    if (stamped.msgId) {
+      this.rememberMessageId(stamped.msgId);
+    }
+
+    try {
+      this.channel?.postMessage(stamped);
     } catch {
       // Ignore closed channel
+    }
+
+    if (this.lanBridgeReady && this.roomName && typeof fetch !== 'undefined') {
+      void fetch('/__saea_lan_signal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          room: this.roomName,
+          fromId: this.selfId,
+          payload: stamped,
+        }),
+      }).catch(() => {});
+    }
+  }
+
+  private rememberMessageId(msgId: string): void {
+    this.seenMsgIds.add(msgId);
+    if (this.seenMsgIds.size > 500) {
+      const oldest = this.seenMsgIds.values().next().value;
+      if (oldest) {
+        this.seenMsgIds.delete(oldest);
+      }
     }
   }
 
   private async handleSignal(msg: LocalSignalMessage): Promise<void> {
     if (this.disconnected || !msg || msg.fromId === this.selfId) {
       return;
+    }
+    if (msg.msgId) {
+      if (this.seenMsgIds.has(msg.msgId)) {
+        return;
+      }
+      this.rememberMessageId(msg.msgId);
     }
 
     if (msg.type === 'announce') {
@@ -312,6 +472,11 @@ export class LocalWebRtcTransport implements PortalTransport {
         this.closePeer(msg.fromId);
         this.emitPeers();
       }
+      return;
+    }
+
+    if (msg.type === 'portal-signal') {
+      this.events.onSignal?.(msg.signal);
       return;
     }
 

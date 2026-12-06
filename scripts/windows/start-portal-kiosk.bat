@@ -16,6 +16,8 @@ set "QUALITY=balanced"
 set "CAMERA=Horion"
 set "ROTATE=0"
 set "AUTOMUTE=0"
+set "ACTIVE_HOURS="
+set "DAILY_RESTART_HOUR=-1"
 set "ACCESS_KEY="
 set "BROWSER=edge"
 
@@ -29,6 +31,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~d
   -Camera "%CAMERA%" ^
   -Rotate %ROTATE% ^
   -AutoMute %AUTOMUTE% ^
+  -ActiveHours "%ACTIVE_HOURS%" ^
+  -DailyRestartHour %DAILY_RESTART_HOUR% ^
   -AccessKey "%ACCESS_KEY%" ^
   -Browser "%BROWSER%" ^
   -KeepAlive

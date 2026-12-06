@@ -1,28 +1,69 @@
-import { hasCloudflareSfuConfig, type PortalEnv } from './env';
+import {
+  hasAnyAccessKey,
+  hasCloudflareSfuConfig,
+  parseUnitKeys,
+  sanitizeSlug,
+  type PortalEnv,
+} from './env';
 
 const CF_REALTIME_API_BASE = 'https://rtc.live.cloudflare.com/v1';
 
-export function corsHeaders(env: PortalEnv, request: Request): Record<string, string> {
+export function getAllowedOrigins(env: PortalEnv): string[] | null {
   const configured = env.PORTAL_ALLOWED_ORIGIN?.trim() || '*';
-  const reqOrigin = request.headers.get('Origin');
+  if (configured === '*') {
+    return null;
+  }
+  const list = configured
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : null;
+}
+
+export function isOriginAllowed(env: PortalEnv, request: Request): boolean {
+  const allowedList = getAllowedOrigins(env);
+  if (!allowedList) {
+    return true;
+  }
+  const reqOrigin = request.headers.get('Origin')?.trim();
+  if (!reqOrigin) {
+    // Requisições sem header Origin (ex.: server-to-server) continuam sujeitas à PORTAL_ACCESS_KEY
+    return true;
+  }
+  try {
+    if (reqOrigin === new URL(request.url).origin) {
+      return true;
+    }
+  } catch {
+    // Ignore invalid request URL
+  }
+  return allowedList.includes(reqOrigin);
+}
+
+export function corsHeaders(env: PortalEnv, request: Request): Record<string, string> {
+  const allowedList = getAllowedOrigins(env);
+  const reqOrigin = request.headers.get('Origin')?.trim();
 
   let allowOrigin = '*';
   const headers: Record<string, string> = {
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Portal-Key',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers':
+      'Content-Type, X-Portal-Key, X-Admin-Key, X-Device-Id, X-Device-Token',
     'Access-Control-Max-Age': '86400',
   };
 
-  if (configured !== '*') {
-    const allowedList = configured
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
+  if (allowedList) {
+    let isSelfOrigin = false;
+    try {
+      isSelfOrigin = Boolean(reqOrigin && reqOrigin === new URL(request.url).origin);
+    } catch {
+      isSelfOrigin = false;
+    }
 
-    if (reqOrigin && allowedList.includes(reqOrigin)) {
+    if (reqOrigin && (isSelfOrigin || allowedList.includes(reqOrigin))) {
       allowOrigin = reqOrigin;
     } else {
-      allowOrigin = allowedList[0] ?? '*';
+      allowOrigin = allowedList[0];
     }
     headers['Vary'] = 'Origin';
   }
@@ -66,9 +107,9 @@ export function verifyAccessKey(
   request: Request,
   env: PortalEnv,
   bodyKey?: unknown,
+  targetUnit?: string,
 ): boolean {
-  const expected = env.PORTAL_ACCESS_KEY?.trim();
-  if (!expected) {
+  if (!hasAnyAccessKey(env)) {
     return true;
   }
 
@@ -80,7 +121,21 @@ export function verifyAccessKey(
     return false;
   }
 
-  return constantTimeEqual(provided, expected);
+  const masterKey = env.PORTAL_ACCESS_KEY?.trim();
+  if (masterKey && constantTimeEqual(provided, masterKey)) {
+    return true;
+  }
+
+  if (targetUnit) {
+    const unitSlug = sanitizeSlug(targetUnit, 48, '');
+    const unitKeys = parseUnitKeys(env);
+    const expectedUnitKey = unitSlug ? unitKeys[unitSlug] : undefined;
+    if (expectedUnitKey && constantTimeEqual(provided, expectedUnitKey)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export async function readJsonBody<T>(request: Request): Promise<T | null> {

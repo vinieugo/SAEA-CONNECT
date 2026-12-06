@@ -1,10 +1,21 @@
 import { QUALITY_PRESETS } from '../config/presets';
 import { isHorionSpecificLabel, type MediaDeviceOption } from '../media/devices';
-import type { FitMode, PortalMode, QualityPresetId } from '../types/portal';
+import type {
+  FitMode,
+  PortalMode,
+  QualityPresetId,
+  ReactionEmoji,
+} from '../types/portal';
 import { ICONS } from './icons';
 
 export interface HudCallbacks {
   onToggleAudio: () => void;
+  onWave: () => void;
+  onReaction: (emoji: ReactionEmoji) => void;
+  onTogglePttMode: (enabled: boolean) => void;
+  onPttPress: () => void;
+  onPttRelease: () => void;
+  onTogglePrivacy: () => void;
   onToggleFullscreen: () => void;
   onToggleDiagnostics: () => void;
   onTogglePip: () => void;
@@ -23,31 +34,37 @@ export class ControlsHud {
   private readonly root: HTMLElement;
   private readonly hudEl: HTMLElement;
   private readonly drawerEl: HTMLElement;
+  private readonly reactionsBarEl: HTMLElement;
   private readonly callbacks: HudCallbacks;
 
   private readonly audioBtn: HTMLButtonElement;
-  private readonly audioLabel: HTMLSpanElement;
   private readonly audioIconWrap: HTMLSpanElement;
-
-  private readonly diagBtn: HTMLButtonElement;
+  private readonly audioCountdownEl: HTMLSpanElement;
+  private readonly reactionToggleBtn: HTMLButtonElement;
+  private readonly privacyBtn: HTMLButtonElement;
   private readonly setupBtn: HTMLButtonElement;
-  private readonly fullscreenBtn: HTMLButtonElement;
-  private readonly fullscreenIconWrap: HTMLSpanElement;
-  private readonly fullscreenLabel: HTMLSpanElement;
+
+  private readonly diagChipBtn: HTMLButtonElement;
+  private readonly fullscreenChipBtn: HTMLButtonElement;
 
   private readonly cameraSelect: HTMLSelectElement;
   private readonly cameraStatusEl: HTMLElement;
   private readonly micSelect: HTMLSelectElement;
-  private readonly qualitySelect: HTMLSelectElement;
-  private readonly layoutSelect: HTMLSelectElement;
+  private readonly qualityChips = new Map<QualityPresetId, HTMLButtonElement>();
 
   private readonly fitCoverBtn: HTMLButtonElement;
   private readonly fitContainBtn: HTMLButtonElement;
   private readonly pipBtn: HTMLButtonElement;
   private readonly cinemaBtn: HTMLButtonElement;
+  private readonly pttChipBtn: HTMLButtonElement;
+  private readonly pttHoldBtn: HTMLButtonElement;
+  private readonly reactionBtns: HTMLButtonElement[] = [];
 
   private drawerOpen = false;
+  private reactionsOpen = false;
+  private pttMode = false;
   private idleTimer: number | null = null;
+  private reactionCooldownTimer: number | null = null;
   private destroyed = false;
 
   private readonly onActivity = () => {
@@ -61,15 +78,17 @@ export class ControlsHud {
     initialMode: PortalMode;
     initialRotateSeconds: number;
     initialFit: FitMode;
+    initialPttMode?: boolean;
     callbacks: HudCallbacks;
   }) {
     this.root = params.root;
     this.callbacks = params.callbacks;
+    this.pttMode = Boolean(params.initialPttMode);
 
     this.hudEl = document.createElement('div');
     this.hudEl.className = 'portal-hud';
 
-    // Drawer de ajustes discretos (C)
+    // Drawer de ajustes de hardware (C) — sem seletores confusos de modo
     this.drawerEl = document.createElement('div');
     this.drawerEl.className = 'portal-drawer';
 
@@ -79,9 +98,7 @@ export class ControlsHud {
     drawerTitle.textContent = 'Ajustes do Portal';
     const closeDrawerBtn = document.createElement('button');
     closeDrawerBtn.type = 'button';
-    closeDrawerBtn.className = 'hud-btn';
-    closeDrawerBtn.style.height = '26px';
-    closeDrawerBtn.style.padding = '0 6px';
+    closeDrawerBtn.className = 'drawer-icon-btn';
     closeDrawerBtn.innerHTML = ICONS.close;
     closeDrawerBtn.addEventListener('click', () => this.setDrawerOpen(false));
     drawerHeader.append(drawerTitle, closeDrawerBtn);
@@ -121,46 +138,27 @@ export class ControlsHud {
       }
     });
 
-    this.qualitySelect = document.createElement('select');
-    this.qualitySelect.className = 'drawer-select';
-    for (const preset of Object.values(QUALITY_PRESETS)) {
-      const opt = document.createElement('option');
-      opt.value = preset.id;
-      opt.textContent = preset.label;
-      this.qualitySelect.appendChild(opt);
-    }
-    this.qualitySelect.value = params.initialQuality;
-    this.qualitySelect.addEventListener('change', () => {
-      this.callbacks.onSelectQuality(this.qualitySelect.value as QualityPresetId);
-    });
+    const qualityChipGroup = document.createElement('div');
+    qualityChipGroup.className = 'drawer-chip-group';
 
-    this.layoutSelect = document.createElement('select');
-    this.layoutSelect.className = 'drawer-select';
-    const layoutOptions: Array<[string, string]> = [
-      ['mirror:0', 'Espelho / Par (1:1)'],
-      ['grid:0', 'Grade (múltiplas unidades)'],
-      ['grid:45', 'Rodízio automático (45s)'],
-    ];
-    for (const [val, label] of layoutOptions) {
-      const opt = document.createElement('option');
-      opt.value = val;
-      opt.textContent = label;
-      this.layoutSelect.appendChild(opt);
-    }
-    if (params.initialMode === 'grid' && params.initialRotateSeconds > 0) {
-      this.layoutSelect.value = 'grid:45';
-    } else if (params.initialMode === 'grid') {
-      this.layoutSelect.value = 'grid:0';
-    } else {
-      this.layoutSelect.value = 'mirror:0';
-    }
-    this.layoutSelect.addEventListener('change', () => {
-      const [m, r] = this.layoutSelect.value.split(':');
-      this.callbacks.onSelectMode(
-        m === 'grid' ? 'grid' : 'mirror',
-        Number.parseInt(r || '0', 10) || 0,
+    const qualityShortLabel: Record<QualityPresetId, string> = {
+      eco: 'Eco 480p',
+      balanced: '720p · 30fps',
+      hd: 'HD 1080p',
+    };
+
+    for (const preset of Object.values(QUALITY_PRESETS)) {
+      const chip = this.makeChip(
+        qualityShortLabel[preset.id],
+        preset.id === params.initialQuality,
+        () => {
+          this.setQualityState(preset.id);
+          this.callbacks.onSelectQuality(preset.id);
+        },
       );
-    });
+      this.qualityChips.set(preset.id, chip);
+      qualityChipGroup.appendChild(chip);
+    }
 
     const cameraRow = this.makeDrawerRow('Câmera', cameraWrap);
     cameraRow.appendChild(this.cameraStatusEl);
@@ -169,108 +167,162 @@ export class ControlsHud {
       drawerHeader,
       cameraRow,
       this.makeDrawerRow('Microfone', this.micSelect),
-      this.makeDrawerRow('Qualidade', this.qualitySelect),
-      this.makeDrawerRow('Visualização', this.layoutSelect),
+      this.makeDrawerRow('Qualidade', qualityChipGroup),
     );
 
     const actions = document.createElement('div');
     actions.className = 'drawer-actions';
 
-    this.fitCoverBtn = this.makeChip('Preencher tela', params.initialFit === 'cover', () => {
+    this.fitCoverBtn = this.makeChip('Preencher', params.initialFit === 'cover', () => {
       this.setFitState('cover');
       this.callbacks.onSelectFit('cover');
     });
-    this.fitContainBtn = this.makeChip('Enquadramento inteiro', params.initialFit === 'contain', () => {
+    this.fitContainBtn = this.makeChip('Enquadrar', params.initialFit === 'contain', () => {
       this.setFitState('contain');
       this.callbacks.onSelectFit('contain');
     });
-    this.pipBtn = this.makeChip('Prévia local (P)', false, () => {
+    this.pipBtn = this.makeChip('Prévia local', false, () => {
       this.callbacks.onTogglePip();
     });
-    this.cinemaBtn = this.makeChip('Modo cinema (H)', false, () => {
+    this.pttChipBtn = this.makeChip('Segure para falar', this.pttMode, () => {
+      this.setPttMode(!this.pttMode);
+      this.callbacks.onTogglePttMode(this.pttMode);
+    });
+    this.diagChipBtn = this.makeChip('Diagnóstico', false, () => {
+      this.callbacks.onToggleDiagnostics();
+    });
+    this.fullscreenChipBtn = this.makeChip('Tela cheia', false, () => {
+      this.callbacks.onToggleFullscreen();
+    });
+    this.cinemaBtn = this.makeChip('Ocultar topo', false, () => {
       this.callbacks.onToggleCinema();
     });
+    const reconnectChip = this.makeChip('Reconectar', false, () => {
+      this.callbacks.onManualReconnect();
+    });
 
-    actions.append(this.fitCoverBtn, this.fitContainBtn, this.pipBtn, this.cinemaBtn);
+    actions.append(
+      this.fitCoverBtn,
+      this.fitContainBtn,
+      this.pipBtn,
+      this.pttChipBtn,
+      this.diagChipBtn,
+      this.fullscreenChipBtn,
+      this.cinemaBtn,
+      reconnectChip,
+    );
 
     if (!params.kiosk) {
-      const configLink = document.createElement('a');
-      configLink.className = 'drawer-chip';
-      configLink.href = '/';
-      configLink.textContent = 'Configurador';
-      actions.appendChild(configLink);
+      const adminLink = document.createElement('a');
+      adminLink.className = 'drawer-chip';
+      adminLink.href = '/';
+      adminLink.textContent = 'Painel Admin';
+      actions.appendChild(adminLink);
     }
 
     const shortcuts = document.createElement('div');
     shortcuts.className = 'drawer-shortcuts';
     shortcuts.textContent =
-      'Atalhos: M áudio · F tela cheia · D diagnóstico · C ajustes · P prévia · H cinema · R reconectar';
+      'Atalhos: M áudio · X privacidade · F tela cheia · D diagnóstico · C ajustes · P prévia · R reconectar';
 
     this.drawerEl.append(actions, shortcuts);
 
-    // Barra flutuante compacta
+    // Popover limpo de reações (abre acima do dock ao tocar no botão de reações)
+    this.reactionsBarEl = document.createElement('div');
+    this.reactionsBarEl.className = 'portal-reactions-bar';
+    const reactionList: ReactionEmoji[] = ['👋', '❤️', '⭐', '😂'];
+    for (const emoji of reactionList) {
+      const rBtn = document.createElement('button');
+      rBtn.type = 'button';
+      rBtn.className = 'reaction-btn';
+      rBtn.textContent = emoji;
+      rBtn.title = `Enviar ${emoji}`;
+      rBtn.addEventListener('click', () => {
+        this.callbacks.onReaction(emoji);
+        this.setReactionsOpen(false);
+      });
+      this.reactionBtns.push(rBtn);
+      this.reactionsBarEl.appendChild(rBtn);
+    }
+
+    // Dock inferior minimalista com botões circulares (padrão institucional SAEA CONNECT)
     const bar = document.createElement('div');
-    bar.className = 'portal-hud-bar';
+    bar.className = 'portal-hud-bar portal-hud-bar--dock';
 
     this.audioBtn = document.createElement('button');
     this.audioBtn.type = 'button';
-    this.audioBtn.className = 'hud-btn';
-    this.audioBtn.title = 'Alternar áudio do portal (M)';
+    this.audioBtn.className = 'hud-circle-btn';
+    this.audioBtn.title = 'Ligar / mutar microfone (M)';
     this.audioIconWrap = document.createElement('span');
-    this.audioIconWrap.style.display = 'inline-flex';
+    this.audioIconWrap.className = 'hud-circle-icon';
     this.audioIconWrap.innerHTML = ICONS.micOff;
-    this.audioLabel = document.createElement('span');
-    this.audioLabel.textContent = 'Áudio mudo';
-    this.audioBtn.append(this.audioIconWrap, this.audioLabel);
+    this.audioCountdownEl = document.createElement('span');
+    this.audioCountdownEl.className = 'hud-circle-badge';
+    this.audioCountdownEl.hidden = true;
+    this.audioBtn.append(this.audioIconWrap, this.audioCountdownEl);
     this.audioBtn.addEventListener('click', () => this.callbacks.onToggleAudio());
+
+    this.reactionToggleBtn = document.createElement('button');
+    this.reactionToggleBtn.type = 'button';
+    this.reactionToggleBtn.className = 'hud-circle-btn';
+    this.reactionToggleBtn.title = 'Enviar reação para as outras escolas';
+    this.reactionToggleBtn.innerHTML = `<span class="hud-circle-icon">${ICONS.smile}</span>`;
+    this.reactionToggleBtn.addEventListener('click', () => {
+      this.setReactionsOpen(!this.reactionsOpen);
+    });
+
+    this.privacyBtn = document.createElement('button');
+    this.privacyBtn.type = 'button';
+    this.privacyBtn.className = 'hud-circle-btn';
+    this.privacyBtn.title = 'Pausar câmera e áudio por privacidade (X)';
+    this.privacyBtn.innerHTML = `<span class="hud-circle-icon">${ICONS.camera}</span>`;
+    this.privacyBtn.addEventListener('click', () => this.callbacks.onTogglePrivacy());
 
     this.setupBtn = document.createElement('button');
     this.setupBtn.type = 'button';
-    this.setupBtn.className = 'hud-btn';
-    this.setupBtn.title = 'Câmera e qualidade (C)';
-    this.setupBtn.innerHTML = `${ICONS.sliders}<span>Ajustes</span>`;
+    this.setupBtn.className = 'hud-circle-btn';
+    this.setupBtn.title = 'Ajustes de câmera e qualidade (C)';
+    this.setupBtn.innerHTML = `<span class="hud-circle-icon">${ICONS.sliders}</span>`;
     this.setupBtn.addEventListener('click', () => this.setDrawerOpen(!this.drawerOpen));
-
-    this.diagBtn = document.createElement('button');
-    this.diagBtn.type = 'button';
-    this.diagBtn.className = 'hud-btn';
-    this.diagBtn.title = 'Diagnóstico rápido (D)';
-    this.diagBtn.innerHTML = `${ICONS.activity}<span>Diagnóstico</span>`;
-    this.diagBtn.addEventListener('click', () => this.callbacks.onToggleDiagnostics());
-
-    const reconnectBtn = document.createElement('button');
-    reconnectBtn.type = 'button';
-    reconnectBtn.className = 'hud-btn';
-    reconnectBtn.title = 'Reconectar portal (R)';
-    reconnectBtn.innerHTML = ICONS.refresh;
-    reconnectBtn.addEventListener('click', () => this.callbacks.onManualReconnect());
-
-    this.fullscreenBtn = document.createElement('button');
-    this.fullscreenBtn.type = 'button';
-    this.fullscreenBtn.className = 'hud-btn';
-    this.fullscreenBtn.title = 'Tela cheia (F)';
-    this.fullscreenIconWrap = document.createElement('span');
-    this.fullscreenIconWrap.style.display = 'inline-flex';
-    this.fullscreenIconWrap.innerHTML = ICONS.fullscreenEnter;
-    this.fullscreenLabel = document.createElement('span');
-    this.fullscreenLabel.textContent = 'Tela cheia';
-    this.fullscreenBtn.append(this.fullscreenIconWrap, this.fullscreenLabel);
-    this.fullscreenBtn.addEventListener('click', () => this.callbacks.onToggleFullscreen());
-
-    const divider = document.createElement('span');
-    divider.className = 'hud-divider';
 
     bar.append(
       this.audioBtn,
-      divider,
+      this.reactionToggleBtn,
+      this.privacyBtn,
       this.setupBtn,
-      this.diagBtn,
-      reconnectBtn,
-      this.fullscreenBtn,
     );
 
-    this.hudEl.append(this.drawerEl, bar);
-    this.root.appendChild(this.hudEl);
+    // Botão touch "Segure para falar" (opcional)
+    this.pttHoldBtn = document.createElement('button');
+    this.pttHoldBtn.type = 'button';
+    this.pttHoldBtn.className = this.pttMode
+      ? 'portal-ptt-btn is-visible'
+      : 'portal-ptt-btn';
+    this.pttHoldBtn.innerHTML = `${ICONS.micOn}<span>Segure para falar</span>`;
+
+    const releasePtt = () => {
+      if (!this.pttHoldBtn.classList.contains('is-pressing')) {
+        return;
+      }
+      this.pttHoldBtn.classList.remove('is-pressing');
+      this.callbacks.onPttRelease();
+    };
+    this.pttHoldBtn.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      this.pttHoldBtn.classList.add('is-pressing');
+      try {
+        this.pttHoldBtn.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore
+      }
+      this.callbacks.onPttPress();
+    });
+    this.pttHoldBtn.addEventListener('pointerup', releasePtt);
+    this.pttHoldBtn.addEventListener('pointercancel', releasePtt);
+    this.pttHoldBtn.addEventListener('lostpointercapture', releasePtt);
+
+    this.hudEl.append(this.drawerEl, this.reactionsBarEl, bar);
+    this.root.append(this.pttHoldBtn, this.hudEl);
 
     window.addEventListener('pointermove', this.onActivity, { passive: true });
     window.addEventListener('pointerdown', this.onActivity, { passive: true });
@@ -289,18 +341,36 @@ export class ControlsHud {
       window.clearTimeout(this.idleTimer);
     }
     this.idleTimer = window.setTimeout(() => {
-      if (!this.drawerOpen) {
+      if (!this.drawerOpen && !this.reactionsOpen) {
         this.root.classList.add('is-idle');
       }
-    }, 4500);
+    }, 5500);
+  }
+
+  startWaveCooldown(_seconds = 10): void {
+    // Mantido por compatibilidade com PortalView
+  }
+
+  setReactionsOpen(open: boolean): void {
+    this.reactionsOpen = open;
+    this.reactionsBarEl.classList.toggle('is-open', open);
+    this.reactionToggleBtn.classList.toggle('is-active', open);
+    this.hudEl.classList.toggle('is-pinned', this.drawerOpen || open);
+    if (open) {
+      this.setDrawerOpen(false);
+      this.wakeUp();
+    }
   }
 
   setDrawerOpen(open: boolean): void {
     this.drawerOpen = open;
     this.drawerEl.classList.toggle('is-open', open);
     this.setupBtn.classList.toggle('is-active', open);
-    this.hudEl.classList.toggle('is-pinned', open);
+    this.hudEl.classList.toggle('is-pinned', open || this.reactionsOpen);
     if (open) {
+      this.reactionsOpen = false;
+      this.reactionsBarEl.classList.remove('is-open');
+      this.reactionToggleBtn.classList.remove('is-active');
       this.wakeUp();
       this.callbacks.onDrawerOpen?.();
     }
@@ -311,7 +381,7 @@ export class ControlsHud {
     if (isFallback && detail) {
       this.cameraStatusEl.textContent = detail;
     } else if (isFallback) {
-      this.cameraStatusEl.textContent = `${label} — clique no botão ao lado para tentar detectar`;
+      this.cameraStatusEl.textContent = `${label} — toque no botão ao lado para tentar detectar`;
     } else {
       this.cameraStatusEl.textContent = `Ativa: ${label}`;
     }
@@ -325,25 +395,22 @@ export class ControlsHud {
   setAudioState(enabled: boolean, remainingSeconds?: number): void {
     this.audioBtn.classList.toggle('is-audio-live', enabled);
     this.audioIconWrap.innerHTML = enabled ? ICONS.micOn : ICONS.micOff;
-    if (!enabled) {
-      this.audioLabel.textContent = 'Áudio mudo';
-    } else if (remainingSeconds && remainingSeconds > 0) {
-      this.audioLabel.textContent = `Áudio (${remainingSeconds}s)`;
+    if (enabled && remainingSeconds && remainingSeconds > 0) {
+      this.audioCountdownEl.textContent = `${remainingSeconds}s`;
+      this.audioCountdownEl.hidden = false;
     } else {
-      this.audioLabel.textContent = 'Áudio ativo';
+      this.audioCountdownEl.textContent = '';
+      this.audioCountdownEl.hidden = true;
     }
   }
 
   setDiagnosticsActive(active: boolean): void {
-    this.diagBtn.classList.toggle('is-active', active);
+    this.diagChipBtn.classList.toggle('is-active', active);
   }
 
   setFullscreenState(isFullscreen: boolean): void {
-    this.fullscreenBtn.classList.toggle('is-active', isFullscreen);
-    this.fullscreenIconWrap.innerHTML = isFullscreen
-      ? ICONS.fullscreenExit
-      : ICONS.fullscreenEnter;
-    this.fullscreenLabel.textContent = isFullscreen ? 'Sair tela cheia' : 'Tela cheia';
+    this.fullscreenChipBtn.classList.toggle('is-active', isFullscreen);
+    this.fullscreenChipBtn.textContent = isFullscreen ? 'Sair tela cheia' : 'Tela cheia';
   }
 
   setPipState(visible: boolean): void {
@@ -354,9 +421,40 @@ export class ControlsHud {
     this.cinemaBtn.classList.toggle('is-active', enabled);
   }
 
+  setPrivacyState(paused: boolean): void {
+    this.privacyBtn.classList.toggle('is-privacy-paused', paused);
+  }
+
+  setPttMode(enabled: boolean): void {
+    this.pttMode = enabled;
+    this.pttChipBtn.classList.toggle('is-active', enabled);
+    this.pttHoldBtn.classList.toggle('is-visible', enabled);
+  }
+
+  startReactionCooldown(ms = 3000): void {
+    if (this.reactionCooldownTimer !== null) {
+      window.clearTimeout(this.reactionCooldownTimer);
+    }
+    for (const btn of this.reactionBtns) {
+      btn.disabled = true;
+    }
+    this.reactionCooldownTimer = window.setTimeout(() => {
+      this.reactionCooldownTimer = null;
+      for (const btn of this.reactionBtns) {
+        btn.disabled = false;
+      }
+    }, ms);
+  }
+
   setFitState(fit: FitMode): void {
     this.fitCoverBtn.classList.toggle('is-active', fit === 'cover');
     this.fitContainBtn.classList.toggle('is-active', fit === 'contain');
+  }
+
+  private setQualityState(quality: QualityPresetId): void {
+    for (const [id, chip] of this.qualityChips.entries()) {
+      chip.classList.toggle('is-active', id === quality);
+    }
   }
 
   updateDevices(params: {
@@ -369,14 +467,14 @@ export class ControlsHud {
     if (params.cameras.length === 0) {
       const opt = document.createElement('option');
       opt.value = '';
-      opt.textContent = 'Nenhuma câmera detectada (fallback)';
+      opt.textContent = 'Nenhuma câmera detectada';
       this.cameraSelect.appendChild(opt);
     } else {
       for (const cam of params.cameras) {
         const opt = document.createElement('option');
         opt.value = cam.deviceId;
         opt.textContent = isHorionSpecificLabel(cam.label)
-          ? `${cam.label} (Horion detectada)`
+          ? `${cam.label} (Horion)`
           : cam.label;
         this.cameraSelect.appendChild(opt);
       }
@@ -410,10 +508,15 @@ export class ControlsHud {
       window.clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+    if (this.reactionCooldownTimer !== null) {
+      window.clearTimeout(this.reactionCooldownTimer);
+      this.reactionCooldownTimer = null;
+    }
     window.removeEventListener('pointermove', this.onActivity);
     window.removeEventListener('pointerdown', this.onActivity);
     window.removeEventListener('touchstart', this.onActivity);
     window.removeEventListener('keydown', this.onActivity);
+    this.pttHoldBtn.remove();
     this.hudEl.remove();
   }
 

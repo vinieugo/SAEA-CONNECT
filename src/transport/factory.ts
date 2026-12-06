@@ -3,9 +3,6 @@ import type {
   ResolvedTransport,
   ServerPublicConfig,
 } from '../types/portal';
-import { CloudflareSfuTransport } from './cloudflare-sfu-transport';
-import { LiveKitTransport } from './livekit-transport';
-import { LocalWebRtcTransport } from './local-webrtc-transport';
 import type { PortalTransport, TransportEvents } from './types';
 
 const FALLBACK_SERVER_CONFIG: ServerPublicConfig = {
@@ -15,6 +12,8 @@ const FALLBACK_SERVER_CONFIG: ServerPublicConfig = {
   cloudflareSfuConfigured: false,
   defaultQuality: 'balanced',
   requiresAccessKey: false,
+  corsRestricted: false,
+  accessKeyEnabled: false,
   iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
   cfSignalingWsUrl: null,
 };
@@ -39,6 +38,8 @@ export async function fetchServerConfig(): Promise<ServerPublicConfig> {
       cloudflareSfuConfigured: Boolean(parsed.cloudflareSfuConfigured),
       defaultQuality: parsed.defaultQuality ?? 'balanced',
       requiresAccessKey: Boolean(parsed.requiresAccessKey),
+      corsRestricted: Boolean(parsed.corsRestricted),
+      accessKeyEnabled: Boolean(parsed.accessKeyEnabled ?? parsed.requiresAccessKey),
       iceServers:
         Array.isArray(parsed.iceServers) && parsed.iceServers.length > 0
           ? parsed.iceServers
@@ -62,18 +63,20 @@ export function resolveTransportKind(
   return serverConfig.transport;
 }
 
-export function createPortalTransport(
+export async function createPortalTransport(
   config: PortalConfig,
   serverConfig: ServerPublicConfig,
   events: TransportEvents,
-): PortalTransport {
+): Promise<PortalTransport> {
   const target = resolveTransportKind(config, serverConfig);
 
   if (target === 'livekit') {
+    const { LiveKitTransport } = await import('./livekit-transport');
     return new LiveKitTransport(events);
   }
 
   if (target === 'cloudflare') {
+    const { CloudflareSfuTransport } = await import('./cloudflare-sfu-transport');
     return new CloudflareSfuTransport(
       events,
       serverConfig.iceServers,
@@ -81,5 +84,6 @@ export function createPortalTransport(
     );
   }
 
+  const { LocalWebRtcTransport } = await import('./local-webrtc-transport');
   return new LocalWebRtcTransport(events, serverConfig.iceServers);
 }

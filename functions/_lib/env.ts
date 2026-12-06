@@ -3,10 +3,13 @@ export type ResolvedTransport = 'livekit' | 'cloudflare' | 'local';
 export type QualityPresetId = 'eco' | 'balanced' | 'hd';
 
 export interface PortalEnv {
+  PORTAL_KV?: KVNamespace;
   PORTAL_TRANSPORT?: string;
   PORTAL_DEFAULT_QUALITY?: string;
   PORTAL_ALLOWED_ORIGIN?: string;
   PORTAL_ACCESS_KEY?: string;
+  PORTAL_ADMIN_KEY?: string;
+  PORTAL_UNIT_KEYS_JSON?: string;
   PORTAL_CHANNELS_JSON?: string;
   LIVEKIT_URL?: string;
   LIVEKIT_API_KEY?: string;
@@ -74,4 +77,33 @@ export function sanitizeSlug(value: unknown, maxLen = 64, fallback = 'unidade'):
 
 export function isValidSessionId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(value);
+}
+
+export function parseUnitKeys(env: PortalEnv): Record<string, string> {
+  const raw = env.PORTAL_UNIT_KEYS_JSON?.trim();
+  if (!raw) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) {
+        const slug = sanitizeSlug(k, 48, '');
+        if (slug) {
+          result[slug] = v.trim();
+        }
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function hasAnyAccessKey(env: PortalEnv): boolean {
+  return Boolean(env.PORTAL_ACCESS_KEY?.trim()) || Object.keys(parseUnitKeys(env)).length > 0;
 }

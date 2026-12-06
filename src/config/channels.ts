@@ -4,6 +4,9 @@ export interface SchoolUnit {
   id: string;
   name: string;
   location?: string;
+  lat?: number;
+  lon?: number;
+  timezone?: string;
 }
 
 export interface ChannelDefinition {
@@ -27,10 +30,38 @@ export interface ChannelDirectoryProvider {
 }
 
 export const DEFAULT_UNITS: SchoolUnit[] = [
-  { id: 'sp-norte', name: 'Unidade SP Norte', location: 'São Paulo' },
-  { id: 'rj-sul', name: 'Unidade RJ Sul', location: 'Rio de Janeiro' },
-  { id: 'bh-centro', name: 'Unidade BH Centro', location: 'Belo Horizonte' },
-  { id: 'poa-leste', name: 'Unidade POA Leste', location: 'Porto Alegre' },
+  {
+    id: 'sp-norte',
+    name: 'Unidade SP Norte',
+    location: 'São Paulo',
+    lat: -23.5505,
+    lon: -46.6333,
+    timezone: 'America/Sao_Paulo',
+  },
+  {
+    id: 'rj-sul',
+    name: 'Unidade RJ Sul',
+    location: 'Rio de Janeiro',
+    lat: -22.9068,
+    lon: -43.1729,
+    timezone: 'America/Sao_Paulo',
+  },
+  {
+    id: 'bh-centro',
+    name: 'Unidade BH Centro',
+    location: 'Belo Horizonte',
+    lat: -19.9167,
+    lon: -43.9345,
+    timezone: 'America/Sao_Paulo',
+  },
+  {
+    id: 'poa-leste',
+    name: 'Unidade POA Leste',
+    location: 'Porto Alegre',
+    lat: -30.0346,
+    lon: -51.2177,
+    timezone: 'America/Sao_Paulo',
+  },
 ];
 
 export const DEFAULT_CHANNELS: ChannelDefinition[] = [

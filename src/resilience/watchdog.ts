@@ -11,6 +11,7 @@ export class PortalWatchdog {
   private lastDecodedFrames = -1;
   private lastProgressAt = Date.now();
   private stallTriggered = false;
+  private consecutiveStalls = 0;
 
   private readonly handleOnline = () => {
     this.resetStall();
@@ -31,21 +32,25 @@ export class PortalWatchdog {
     window.addEventListener('offline', this.handleOffline);
   }
 
-  resetStall(): void {
+  resetStall(resetCooldown = true): void {
     this.lastDecodedFrames = -1;
     this.lastProgressAt = Date.now();
     this.stallTriggered = false;
+    if (resetCooldown) {
+      this.consecutiveStalls = 0;
+    }
   }
 
   reportPlaybackSample(params: {
     status: ConnectionStatus;
     hasRemoteVideo: boolean;
+    isPlaying: boolean;
     totalVideoFrames: number;
   }): void {
-    const { status, hasRemoteVideo, totalVideoFrames } = params;
+    const { status, hasRemoteVideo, isPlaying, totalVideoFrames } = params;
 
-    if (status !== 'connected' || !hasRemoteVideo || !navigator.onLine) {
-      this.resetStall();
+    if (status !== 'connected' || !hasRemoteVideo || !isPlaying || !navigator.onLine) {
+      this.resetStall(false);
       return;
     }
 
@@ -54,11 +59,14 @@ export class PortalWatchdog {
       this.lastDecodedFrames = totalVideoFrames;
       this.lastProgressAt = now;
       this.stallTriggered = false;
+      this.consecutiveStalls = 0;
       return;
     }
 
-    if (!this.stallTriggered && now - this.lastProgressAt > 15_000) {
+    const thresholdMs = Math.min(60_000, 15_000 + this.consecutiveStalls * 15_000);
+    if (!this.stallTriggered && now - this.lastProgressAt > thresholdMs) {
       this.stallTriggered = true;
+      this.consecutiveStalls += 1;
       this.callbacks.onStallDetected();
     }
   }

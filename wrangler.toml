@@ -8,7 +8,11 @@ PORTAL_TRANSPORT = "auto"
 # Qualidade padrão para mini PCs Windows + telas Horion A ("eco" | "balanced" | "hd")
 PORTAL_DEFAULT_QUALITY = "balanced"
 # Restrinja ao domínio de produção em ambiente escolar (ex.: "https://portal.sua-rede.edu.br")
-PORTAL_ALLOWED_ORIGIN = "*"
+PORTAL_ALLOWED_ORIGIN = "https://saea-school-portal.pages.dev"
+
+[[kv_namespaces]]
+binding = "PORTAL_KV"
+id = "ad3dc2659e3d434ca0f67093163c4598"
 
 # IMPORTANTE: Nunca coloque segredos neste arquivo.
 # Configure os segredos via Cloudflare Pages Dashboard (Settings -> Environment variables)
