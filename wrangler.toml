@@ -1,0 +1,23 @@
+name = "saea-school-portal"
+compatibility_date = "2026-01-15"
+pages_build_output_dir = "./dist"
+
+[vars]
+# "auto" seleciona LiveKit se configurado, senão Cloudflare Realtime SFU, senão modo local P2P (BroadcastChannel)
+PORTAL_TRANSPORT = "auto"
+# Qualidade padrão para mini PCs Windows + telas Horion A ("eco" | "balanced" | "hd")
+PORTAL_DEFAULT_QUALITY = "balanced"
+# Restrinja ao domínio de produção em ambiente escolar (ex.: "https://portal.sua-rede.edu.br")
+PORTAL_ALLOWED_ORIGIN = "*"
+
+# IMPORTANTE: Nunca coloque segredos neste arquivo.
+# Configure os segredos via Cloudflare Pages Dashboard (Settings -> Environment variables)
+# ou via CLI:
+#   npx wrangler pages secret put LIVEKIT_URL
+#   npx wrangler pages secret put LIVEKIT_API_KEY
+#   npx wrangler pages secret put LIVEKIT_API_SECRET
+#   npx wrangler pages secret put CF_SFU_APP_ID
+#   npx wrangler pages secret put CF_SFU_APP_TOKEN
+#   npx wrangler pages secret put PORTAL_ACCESS_KEY
+#
+# Para desenvolvimento local com `npm run pages:dev`, copie `.dev.vars.example` para `.dev.vars`.

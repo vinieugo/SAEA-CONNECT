@@ -1,0 +1,17 @@
+# Copie este arquivo para `.dev.vars` para testar localmente com `npm run pages:dev`
+# NUNCA faça commit do arquivo `.dev.vars` real.
+
+PORTAL_TRANSPORT=auto
+PORTAL_DEFAULT_QUALITY=balanced
+PORTAL_ALLOWED_ORIGIN=*
+PORTAL_ACCESS_KEY=
+
+# Descomente e preencha para testar com LiveKit localmente:
+# LIVEKIT_URL=wss://seu-projeto.livekit.cloud
+# LIVEKIT_API_KEY=API...
+# LIVEKIT_API_SECRET=...
+
+# Ou preencha para testar com Cloudflare Realtime SFU:
+# CF_SFU_APP_ID=
+# CF_SFU_APP_TOKEN=
+# CF_SFU_SIGNALING_WS_URL=
