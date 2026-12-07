@@ -2,8 +2,11 @@ import { sanitizeSlug, type PortalEnv, type QualityPresetId } from '../../_lib/e
 import { jsonResponse, readJsonBody } from '../../_lib/http';
 import {
   generateRandomToken,
+  listDevicesFromKv,
+  listUnitsFromKv,
   normalizePairingCode,
   saveDeviceToKv,
+  saveUnitsToKv,
   sha256Hex,
   verifyAdminRequest,
   type PairingRecord,
@@ -14,6 +17,7 @@ interface ApproveBody {
   code?: string;
   label?: string;
   unitId?: string;
+  autoTestUnit?: boolean;
   mode?: 'mirror' | 'grid';
   peerUnitId?: string;
   channel?: string;
@@ -48,10 +52,45 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
     );
   }
 
-  const unitId = sanitizeSlug(body.unitId, 48, 'sp-norte');
-  const mode = body.mode === 'mirror' ? 'mirror' : 'grid';
+  let unitId = sanitizeSlug(body.unitId, 48, 'sp-norte');
+  let unitName: string | undefined;
+  let defaultLabel = `Tela ${unitId}`;
+  let mode: 'mirror' | 'grid' = body.mode === 'mirror' ? 'mirror' : 'grid';
+  let channel: string | undefined =
+    mode === 'grid' ? sanitizeSlug(body.channel, 64, 'rede-saea') : undefined;
   const quality: QualityPresetId =
     body.quality === 'eco' || body.quality === 'hd' ? body.quality : 'balanced';
+
+  if (body.autoTestUnit) {
+    const [units, devices] = await Promise.all([
+      listUnitsFromKv(env),
+      listDevicesFromKv(env),
+    ]);
+    const usedUnitIds = new Set<string>(units.map((u) => u.id));
+    for (const dev of devices) {
+      if (!dev.revoked && dev.unitId) {
+        usedUnitIds.add(dev.unitId);
+      }
+    }
+
+    let n = 1;
+    while (usedUnitIds.has(`teste-${n}`)) {
+      n += 1;
+    }
+
+    const newUnit = {
+      id: `teste-${n}`,
+      name: `Teste ${n}`,
+      location: 'Teste',
+      timezone: 'America/Sao_Paulo',
+    };
+    await saveUnitsToKv(env, [...units, newUnit]);
+    unitId = newUnit.id;
+    unitName = newUnit.name;
+    defaultLabel = `Tela ${n}`;
+    mode = 'grid';
+    channel = 'rede-saea';
+  }
 
   const rawToken = generateRandomToken('saea_dev');
   const tokenHash = await sha256Hex(rawToken);
@@ -59,11 +98,11 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
 
   const device: StoredDevice = {
     deviceId: record.deviceId,
-    label: body.label?.trim().slice(0, 64) || `Tela ${unitId}`,
+    label: body.label?.trim().slice(0, 64) || defaultLabel,
     unitId,
     mode,
     peerUnitId: mode === 'mirror' && body.peerUnitId ? sanitizeSlug(body.peerUnitId, 48, '') : undefined,
-    channel: mode === 'grid' ? sanitizeSlug(body.channel, 64, 'rede-saea') : undefined,
+    channel,
     rotateSeconds: Math.max(0, Math.min(1800, Number(body.rotateSeconds) || 0)),
     quality,
     activeHours: body.activeHours?.trim() || undefined,
@@ -91,6 +130,7 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
     ok: true,
     deviceId: device.deviceId,
     unitId: device.unitId,
+    unitName: unitName ?? device.unitId,
     label: device.label,
   });
 };

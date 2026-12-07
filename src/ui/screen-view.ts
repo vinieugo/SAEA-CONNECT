@@ -1,3 +1,4 @@
+import QRCode from 'qrcode';
 import {
   clearDeviceCredentials,
   getDeviceCredentials,
@@ -123,7 +124,20 @@ export class ScreenView {
     const subtitle = document.createElement('p');
     subtitle.textContent =
       notice ||
-      'Abra o painel administrativo no seu celular ou computador, digite o código abaixo e escolha a unidade escolar desta tela.';
+      'Escaneie o QR Code com o celular (admin) para criar uma unidade de teste automaticamente, ou digite o código abaixo no painel.';
+
+    const qrArea = document.createElement('div');
+    qrArea.className = 'pairing-qr-area';
+
+    const qrBox = document.createElement('div');
+    qrBox.className = 'pairing-qr-box is-loading';
+    qrBox.textContent = 'QR...';
+
+    const qrHint = document.createElement('div');
+    qrHint.className = 'pairing-qr-hint';
+    qrHint.textContent = 'Escaneie com o celular para vincular automaticamente';
+
+    qrArea.append(qrBox, qrHint);
 
     const codeBox = document.createElement('div');
     codeBox.className = 'pairing-code-box';
@@ -150,7 +164,7 @@ export class ScreenView {
     adminLink.textContent = 'Abrir Painel Admin';
 
     actions.append(refreshBtn, adminLink);
-    card.append(brandHeader, title, subtitle, codeBox, statusLine, actions);
+    card.append(brandHeader, title, subtitle, qrArea, codeBox, statusLine, actions);
     page.appendChild(card);
     this.host.appendChild(page);
 
@@ -171,6 +185,22 @@ export class ScreenView {
       const deviceId = data.deviceId;
       codeBox.textContent = code;
       statusLine.textContent = `Aguardando aprovação em ${window.location.origin}...`;
+
+      const pairUrl = `${window.location.origin}/?pair=${encodeURIComponent(code)}`;
+      try {
+        const svg = await QRCode.toString(pairUrl, {
+          type: 'svg',
+          margin: 2,
+          width: 200,
+          color: { dark: '#0b0f17', light: '#ffffff' },
+        });
+        if (!this.destroyed) {
+          qrBox.classList.remove('is-loading');
+          qrBox.innerHTML = svg;
+        }
+      } catch {
+        qrArea.hidden = true;
+      }
 
       this.pollTimer = window.setInterval(async () => {
         if (this.destroyed) {

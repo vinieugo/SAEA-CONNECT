@@ -155,6 +155,8 @@ export class AdminView {
   private trafficInitialized = false;
   private lastSyncedAt = 0;
   private refreshTimer: number | null = null;
+  private pendingPairCode: string | null = null;
+  private qrPairBanner: { ok: boolean; text: string } | null = null;
 
   private contentEl: HTMLElement | null = null;
   private topbarTitleEl: HTMLElement | null = null;
@@ -170,7 +172,23 @@ export class AdminView {
 
   async mount(): Promise<void> {
     try {
-      this.adminKey = window.sessionStorage.getItem(ADMIN_SESSION_KEY)?.trim() ?? '';
+      const params = new URLSearchParams(window.location.search);
+      const qrCode = (params.get('pair')?.trim().toUpperCase() ?? '')
+        .replace(/[^A-Z0-9-]/g, '')
+        .slice(0, 10);
+      if (qrCode) {
+        this.pendingPairCode = qrCode;
+        window.history.replaceState(null, '', '/');
+      }
+    } catch {
+      // Ignore history/URL restriction
+    }
+
+    try {
+      this.adminKey =
+        window.localStorage.getItem(ADMIN_SESSION_KEY)?.trim() ??
+        window.sessionStorage.getItem(ADMIN_SESSION_KEY)?.trim() ??
+        '';
     } catch {
       this.adminKey = '';
     }
@@ -180,6 +198,7 @@ export class AdminView {
       if (ok) {
         this.renderConsole();
         this.startAutoRefresh();
+        void this.processPendingQrPair();
         return;
       }
       this.adminKey = '';
@@ -296,7 +315,10 @@ export class AdminView {
 
     const form = document.createElement('form');
     form.className = 'portal-modal-card';
-    form.innerHTML = `${renderBrandLockup({ variant: 'hero', subtitle: 'Console Administrativo' })}<p>Informe sua senha de administrador para parear telas, acompanhar o tráfego por hora e gerenciar unidades.</p>`;
+    const loginDescription = this.pendingPairCode
+      ? `Código <strong>${this.pendingPairCode}</strong> detectado via QR Code. Informe a senha de administrador para vincular automaticamente.`
+      : 'Informe sua senha de administrador para parear telas, acompanhar o tráfego por hora e gerenciar unidades.';
+    form.innerHTML = `${renderBrandLockup({ variant: 'hero', subtitle: 'Console Administrativo' })}<p>${loginDescription}</p>`;
 
     const input = document.createElement('input');
     input.type = 'password';
@@ -330,12 +352,14 @@ export class AdminView {
         return;
       }
       try {
+        window.localStorage.setItem(ADMIN_SESSION_KEY, key);
         window.sessionStorage.setItem(ADMIN_SESSION_KEY, key);
       } catch {
         // Ignore
       }
       this.renderConsole();
       this.startAutoRefresh();
+      void this.processPendingQrPair();
     });
 
     page.appendChild(form);
@@ -920,10 +944,91 @@ export class AdminView {
   // ===========================================================================
   // Aba 2: Telas & Pareamento
   // ===========================================================================
+  private async processPendingQrPair(): Promise<void> {
+    if (!this.pendingPairCode) {
+      return;
+    }
+    const code = this.pendingPairCode;
+    this.pendingPairCode = null;
+
+    this.activeTab = 'screens';
+    this.qrPairBanner = {
+      ok: true,
+      text: `Vinculando código ${code} automaticamente como unidade de teste...`,
+    };
+    this.renderConsole();
+
+    try {
+      const resp = await fetch('/api/admin/pair-approve', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Key': this.adminKey,
+        },
+        body: JSON.stringify({
+          code,
+          autoTestUnit: true,
+          mode: 'grid',
+          channel: 'rede-saea',
+          rotateSeconds: 0,
+          quality: 'balanced',
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        unitId?: string;
+        unitName?: string;
+        message?: string;
+      };
+
+      if (!resp.ok || !data.ok) {
+        this.qrPairBanner = {
+          ok: false,
+          text: data.message || `Não foi possível vincular o código ${code}.`,
+        };
+        this.renderActiveSection();
+        return;
+      }
+
+      this.qrPairBanner = {
+        ok: true,
+        text: `Tela vinculada automaticamente como "${data.unitName ?? data.unitId}" (${code})!`,
+      };
+      await this.loadDashboardData();
+      this.updateChromeMeta();
+      this.renderActiveSection();
+    } catch {
+      this.qrPairBanner = {
+        ok: false,
+        text: `Erro de rede ao vincular automaticamente o código ${code}.`,
+      };
+      this.renderActiveSection();
+    }
+  }
+
   private renderScreensSection(): HTMLElement {
     const wrap = document.createElement('div');
     wrap.className = 'admin-section-stack';
     wrap.id = 'admin-screens-panel';
+
+    if (this.qrPairBanner) {
+      const banner = document.createElement('div');
+      banner.className = `admin-qr-banner ${this.qrPairBanner.ok ? 'is-ok' : 'is-error'}`;
+      const msgEl = document.createElement('span');
+      msgEl.textContent = this.qrPairBanner.text;
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'btn btn-sm';
+      closeBtn.innerHTML = ICONS.close;
+      closeBtn.title = 'Fechar aviso';
+      closeBtn.setAttribute('aria-label', 'Fechar aviso');
+      closeBtn.addEventListener('click', () => {
+        this.qrPairBanner = null;
+        banner.remove();
+      });
+      banner.append(msgEl, closeBtn);
+      wrap.appendChild(banner);
+    }
 
     // Card 1: Parear nova tela
     const pairCard = document.createElement('section');
@@ -1610,6 +1715,7 @@ export class AdminView {
   private logout(): void {
     this.destroy();
     try {
+      window.localStorage.removeItem(ADMIN_SESSION_KEY);
       window.sessionStorage.removeItem(ADMIN_SESSION_KEY);
     } catch {
       // Ignore
