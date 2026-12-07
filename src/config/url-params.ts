@@ -103,13 +103,15 @@ export function storeSessionAccessKey(accessKey?: string): void {
 }
 
 export function parsePortalRoute(loc: Location): RouteMatch {
-  const pathname = loc.pathname.replace(/\/+$/, '') || '/';
+  const pathname = (loc.pathname.replace(/\/+$/, '') || '/').toLowerCase();
 
-  if (pathname === '/tela' || pathname === '/screen') {
+  if (
+    pathname === '/tela' ||
+    pathname === '/telas' ||
+    pathname === '/screen' ||
+    pathname === '/screens'
+  ) {
     return { view: 'screen' };
-  }
-  if (pathname === '/admin') {
-    return { view: 'admin' };
   }
 
   const params = new URLSearchParams(loc.search);
@@ -120,8 +122,12 @@ export function parsePortalRoute(loc: Location): RouteMatch {
     params.has('channel') ||
     params.has('mode');
 
-  if (pathname !== '/portal' && !hasPortalParams) {
+  if (pathname === '/' && !hasPortalParams) {
     return { view: 'admin' };
+  }
+
+  if (pathname !== '/portal' && !hasPortalParams) {
+    return { view: 'screen' };
   }
 
   const rawUnit = params.get('unit') || 'sp-norte';
