@@ -109,7 +109,7 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
       name: displayName,
       metadata,
       attributes: { unit: unitSlug },
-      ttlSeconds: 2 * 3600,
+      ttlSeconds: 24 * 3600,
     });
 
     return jsonResponse({

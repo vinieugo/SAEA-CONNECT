@@ -6,6 +6,7 @@ import {
   Room,
   RoomEvent,
   Track,
+  VideoPreset,
   VideoPresets,
   VideoQuality,
   type LocalTrackPublication,
@@ -14,7 +15,6 @@ import {
   type RemoteParticipant,
   type RemoteTrackPublication,
   type RemoteVideoTrack,
-  type VideoPreset,
 } from 'livekit-client';
 import {
   AMBIENT_PROFILES,
@@ -46,8 +46,8 @@ interface TokenApiResponse {
 }
 
 const SIMULCAST_MAP: Record<SimulcastLayerKey, VideoPreset> = {
-  h180: VideoPresets.h180,
-  h360: VideoPresets.h360,
+  h180: new VideoPreset(256, 144, 150_000, 15),
+  h360: new VideoPreset(512, 288, 450_000, 20),
   h720: VideoPresets.h720,
   h1080: VideoPresets.h1080,
 };
@@ -69,6 +69,7 @@ export class LiveKitTransport implements PortalTransport {
   >();
   private readonly activeSpeakerIds = new Set<string>();
   private readonly peerStreamCache = new Map<string, { sig: string; stream: MediaStream | null }>();
+  private readonly peerVideoState = new Map<string, string>();
   private readonly textDecoder = new TextDecoder();
   private readonly textEncoder = new TextEncoder();
 
@@ -77,7 +78,8 @@ export class LiveKitTransport implements PortalTransport {
   private videoPub: LocalTrackPublication | null = null;
   private currentVideoTrack: MediaStreamTrack | null = null;
   private currentAudioTrack: MediaStreamTrack | null = null;
-  private preferredCodec: VideoCodecPreference = 'h264';
+  private preferredCodec: VideoCodecPreference = 'vp8';
+  private baselineEncodings: Array<{ maxBitrate?: number; maxFramerate?: number }> | null = null;
   private emptyRoomTimer: number | null = null;
   private privacyPaused = false;
   private ambientMode = false;
@@ -92,7 +94,7 @@ export class LiveKitTransport implements PortalTransport {
 
     this.manualDisconnect = false;
     this.config = input.config;
-    this.preferredCodec = input.config.codec ?? 'h264';
+    this.preferredCodec = input.config.codec ?? 'vp8';
     this.events.onStatusChange('connecting', 'Solicitando credenciais do SFU...');
 
     const tokenResp = await fetch('/api/token', {
@@ -127,6 +129,15 @@ export class LiveKitTransport implements PortalTransport {
       adaptiveStream: true,
       dynacast: true,
       stopLocalTrackOnUnpublish: false,
+      reconnectPolicy: {
+        nextRetryDelayInMs(context) {
+          if (context.retryCount >= 10) {
+            return null;
+          }
+          const delays = [500, 1000, 2000, 3000, 5000, 7000, 10_000, 10_000, 10_000, 10_000];
+          return delays[context.retryCount] ?? 10_000;
+        },
+      },
       publishDefaults: {
         simulcast: true,
         videoCodec: this.preferredCodec,
@@ -140,7 +151,11 @@ export class LiveKitTransport implements PortalTransport {
     this.bindRoomEvents(room);
 
     this.events.onStatusChange('connecting', 'Conectando ao SFU em tempo real...');
-    await room.connect(data.url, data.token);
+    await room.connect(data.url, data.token, {
+      autoSubscribe: true,
+      maxRetries: 5,
+      peerConnectionTimeout: 20_000,
+    });
 
     await this.publishVideoTrack(input.videoTrack, input.preset, {
       isSimulated: input.isSimulatedCamera,
@@ -160,12 +175,14 @@ export class LiveKitTransport implements PortalTransport {
     this.detachAllAttachedMedia();
     this.activeSpeakerIds.clear();
     this.peerStreamCache.clear();
+    this.peerVideoState.clear();
     this.privacyPaused = false;
     this.ambientMode = false;
 
     const room = this.room;
     this.room = null;
     this.videoPub = null;
+    this.baselineEncodings = null;
     this.currentVideoTrack = null;
     this.currentAudioTrack = null;
 
@@ -249,6 +266,7 @@ export class LiveKitTransport implements PortalTransport {
     }
     const layers = selectedKeys.map((key) => SIMULCAST_MAP[key]);
 
+    this.baselineEncodings = null;
     this.videoPub = await this.room.localParticipant.publishTrack(track, {
       name: 'camera',
       source: Track.Source.Camera,
@@ -389,19 +407,45 @@ export class LiveKitTransport implements PortalTransport {
     }
   }
 
-  setPeerVideoVisible(peerId: string, visible: boolean): void {
+  setPeerVideoVisible(
+    peerId: string,
+    visible: boolean,
+    quality: 'low' | 'medium' | 'high' | 'auto' = 'auto',
+  ): void {
     const participant = this.findRemoteParticipant(peerId);
     if (!participant) {
       return;
     }
+
+    const desiredKey = `${visible ? '1' : '0'}:${quality}`;
+    let hasVideoPub = false;
+    for (const pub of participant.trackPublications.values()) {
+      if ((pub as RemoteTrackPublication).kind === Track.Kind.Video) {
+        hasVideoPub = true;
+        break;
+      }
+    }
+    if (!hasVideoPub) {
+      return;
+    }
+
+    if (this.peerVideoState.get(peerId) === desiredKey) {
+      return;
+    }
+    this.peerVideoState.set(peerId, desiredKey);
+
     for (const pub of participant.trackPublications.values()) {
       const typedPub = pub as RemoteTrackPublication;
       if (typedPub.kind === Track.Kind.Video) {
         typedPub.setEnabled(visible);
         if (visible) {
-          typedPub.setVideoQuality(VideoQuality.HIGH);
-        } else {
-          typedPub.setVideoQuality(VideoQuality.LOW);
+          if (quality === 'low') {
+            typedPub.setVideoQuality(VideoQuality.LOW);
+          } else if (quality === 'medium') {
+            typedPub.setVideoQuality(VideoQuality.MEDIUM);
+          } else if (quality === 'high') {
+            typedPub.setVideoQuality(VideoQuality.HIGH);
+          }
         }
       }
     }
@@ -531,6 +575,7 @@ export class LiveKitTransport implements PortalTransport {
     });
 
     room.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
+      console.warn('[SAEA LiveKit] Desconectado:', reason);
       if (!this.manualDisconnect) {
         if (reason === DisconnectReason.DUPLICATE_IDENTITY) {
           const unitLabel = this.config?.unit ?? 'atual';
@@ -552,10 +597,16 @@ export class LiveKitTransport implements PortalTransport {
     });
     room.on(RoomEvent.ParticipantDisconnected, (participant: RemoteParticipant) => {
       this.peerStreamCache.delete(participant.identity);
+      this.peerVideoState.delete(participant.identity);
       this.syncEmptyRoomUpstream();
       this.emitPeers();
     });
-    room.on(RoomEvent.TrackSubscribed, () => this.emitPeers());
+    room.on(RoomEvent.TrackSubscribed, (_track, pub, participant) => {
+      if (pub.kind === Track.Kind.Video) {
+        this.peerVideoState.delete(participant.identity);
+      }
+      this.emitPeers();
+    });
     room.on(RoomEvent.TrackUnsubscribed, () => this.emitPeers());
     room.on(RoomEvent.TrackMuted, () => this.emitPeers());
     room.on(RoomEvent.TrackUnmuted, () => this.emitPeers());
@@ -679,19 +730,55 @@ export class LiveKitTransport implements PortalTransport {
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
-      const primary = params.encodings[params.encodings.length - 1];
+      if (
+        !this.baselineEncodings ||
+        this.baselineEncodings.length !== params.encodings.length
+      ) {
+        this.baselineEncodings = params.encodings.map((e) => ({
+          maxBitrate: e.maxBitrate,
+          maxFramerate: e.maxFramerate,
+        }));
+      }
+
       if (ambient) {
         const profile =
           AMBIENT_PROFILES[this.config?.traffic?.ambientProfile ?? 'ultra'] ??
           AMBIENT_PROFILES.ultra;
-        primary.maxBitrate = profile.maxBitrate;
-        primary.maxFramerate = profile.maxFramerate;
-        primary.scaleResolutionDownBy = profile.scaleResolutionDownBy;
+        const safeFps = Math.max(5, profile.maxFramerate);
+        const safeBitrate = Math.max(140_000, profile.maxBitrate);
+
+        if (params.encodings.length > 1) {
+          const baseLayerBitrate = this.baselineEncodings[0]?.maxBitrate;
+          params.encodings[0].active = true;
+          params.encodings[0].maxFramerate = safeFps;
+          params.encodings[0].maxBitrate =
+            typeof baseLayerBitrate === 'number'
+              ? Math.min(safeBitrate, baseLayerBitrate)
+              : safeBitrate;
+          for (let i = 1; i < params.encodings.length; i += 1) {
+            params.encodings[i].active = false;
+          }
+        } else {
+          params.encodings[0].active = true;
+          params.encodings[0].maxFramerate = safeFps;
+          params.encodings[0].maxBitrate = safeBitrate;
+        }
       } else {
-        primary.maxBitrate = preset.maxBitrate;
-        primary.maxFramerate = preset.frameRate;
-        primary.scaleResolutionDownBy = 1;
+        for (let i = 0; i < params.encodings.length; i += 1) {
+          const baseline = this.baselineEncodings[i];
+          params.encodings[i].active = true;
+          if (baseline?.maxBitrate !== undefined) {
+            params.encodings[i].maxBitrate = baseline.maxBitrate;
+          }
+          if (baseline?.maxFramerate !== undefined) {
+            params.encodings[i].maxFramerate = baseline.maxFramerate;
+          }
+        }
+        const highest = params.encodings[params.encodings.length - 1];
+        highest.maxBitrate = preset.maxBitrate;
+        highest.maxFramerate = preset.frameRate;
       }
+
       await sender.setParameters(params);
     } catch {
       // Ignore if driver restricts dynamic encoding update

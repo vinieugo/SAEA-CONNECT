@@ -46,7 +46,11 @@ export interface PortalTransport {
     videoEl: HTMLVideoElement,
     audioEl: HTMLAudioElement,
   ): void;
-  setPeerVideoVisible?(peerId: string, visible: boolean): void;
+  setPeerVideoVisible?(
+    peerId: string,
+    visible: boolean,
+    quality?: 'low' | 'medium' | 'high' | 'auto',
+  ): void;
   setPrivacyPaused?(paused: boolean): Promise<void>;
   setAmbientMode?(ambient: boolean, preset: QualityPreset): Promise<void>;
   sendSignal?(signal: PortalSignal): Promise<void>;

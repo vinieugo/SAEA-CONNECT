@@ -34,6 +34,7 @@ export class ScreenView {
   private holdTimer: number | null = null;
   private currentConfigVersion = 0;
   private currentTrafficVersion = 0;
+  private currentTraffic: TrafficSettings | undefined;
   private currentDeviceId = '';
   private destroyed = false;
   private accumRxBytes = 0;
@@ -270,6 +271,7 @@ export class ScreenView {
 
     this.currentConfigVersion = remote.configVersion;
     this.currentTrafficVersion = remote.traffic?.version ?? 0;
+    this.currentTraffic = remote.traffic;
     this.currentDeviceId = creds.deviceId;
     this.host.innerHTML = '';
 
@@ -347,12 +349,26 @@ export class ScreenView {
         return;
       }
       const nextTrafficVersion = next?.traffic?.version ?? 0;
-      if (
-        next &&
-        (next.configVersion !== this.currentConfigVersion ||
-          nextTrafficVersion !== this.currentTrafficVersion)
-      ) {
+      if (next && next.configVersion !== this.currentConfigVersion) {
         await this.launchManagedPortal(creds, next);
+      } else if (next && nextTrafficVersion !== this.currentTrafficVersion) {
+        const prevT = this.currentTraffic;
+        const nextT = next.traffic;
+        const onlyNoticeChanged =
+          Boolean(prevT && nextT) &&
+          prevT!.gridResolution === nextT!.gridResolution &&
+          prevT!.expandedQuality === nextT!.expandedQuality &&
+          prevT!.presenceAdaptive === nextT!.presenceAdaptive &&
+          prevT!.ambientProfile === nextT!.ambientProfile &&
+          (prevT!.defaultActiveHours ?? '') === (nextT!.defaultActiveHours ?? '');
+
+        if (onlyNoticeChanged) {
+          this.currentTrafficVersion = nextTrafficVersion;
+          this.currentTraffic = nextT;
+          this.portalView?.updateDailyNotice(nextT?.dailyNotice ?? '');
+        } else {
+          await this.launchManagedPortal(creds, next);
+        }
       }
     }, 45_000);
   }

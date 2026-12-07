@@ -4,7 +4,7 @@ import {
   resolveRoomName,
   type SchoolUnit,
 } from '../config/channels';
-import { getQualityPreset } from '../config/presets';
+import { DEFAULT_TRAFFIC_SETTINGS, getQualityPreset } from '../config/presets';
 import { buildPortalUrl, storeSessionAccessKey } from '../config/url-params';
 import { LocalMediaManager } from '../media/local-media';
 import { PresenceDetector } from '../media/presence-detector';
@@ -143,6 +143,7 @@ export class PortalView {
   private autoMuteTimer: number | null = null;
   private noticeTimer: number | null = null;
   private waveOverlayTimer: number | null = null;
+  private isConnecting = false;
   private destroyed = false;
 
   private readonly handleKeyDown = (event: KeyboardEvent) => {
@@ -743,7 +744,7 @@ export class PortalView {
   }
 
   private async connectTransport(): Promise<void> {
-    if (this.destroyed || !this.serverConfig || this.isSleeping) {
+    if (this.destroyed || !this.serverConfig || this.isSleeping || this.isConnecting) {
       return;
     }
 
@@ -760,83 +761,88 @@ export class PortalView {
       return;
     }
 
-    if (this.transport) {
-      for (const [peerId, entry] of this.tiles.entries()) {
-        this.transport.detachPeerMedia?.(peerId, entry.video, entry.audio);
-      }
-      try {
-        await this.transport.disconnect();
-      } catch {
-        // Ignore
-      }
-      this.transport = null;
-    }
-
-    const transport = await createPortalTransport(this.config, this.serverConfig, {
-      onStatusChange: (nextStatus, detail) => {
-        if (this.destroyed || this.isSleeping) {
-          return;
-        }
-        this.setStatus(nextStatus, detail);
-        if (nextStatus === 'connected') {
-          this.backoff.reset();
-          this.reconnectingSince = null;
-          this.hideStatusPill();
-          this.gridEl.classList.remove('is-reconnecting');
-          this.updateStandbyVisibility();
-        } else if (nextStatus === 'reconnecting') {
-          if (this.reconnectingSince === null) {
-            this.reconnectingSince = Date.now();
-          }
-          this.gridEl.classList.add('is-reconnecting');
-          this.showStatusPill(detail || 'Reconectando ao portal...', 'warn');
-        } else if (nextStatus === 'error') {
-          this.showStatusPill(detail || 'Falha na conexão do portal', 'error');
-        }
-      },
-      onPeersChange: (nextPeers) => {
-        if (this.destroyed || this.isSleeping) {
-          return;
-        }
-        this.peers = nextPeers;
-        this.renderPeers();
-      },
-      onError: (msg) => {
-        if (!this.destroyed && !this.isSleeping) {
-          this.scheduleReconnect(msg);
-        }
-      },
-      onSignal: (signal) => {
-        if (!this.destroyed && !this.isSleeping) {
-          this.handleIncomingSignal(signal);
-        }
-      },
-    });
-
-    if (this.destroyed || this.isSleeping) {
-      await transport.disconnect();
-      return;
-    }
-
-    this.transport = transport;
-    this.setStatus('connecting', 'Conectando ao portal...');
-
+    this.isConnecting = true;
     try {
-      await transport.connect({
-        config: this.config,
-        roomName: this.roomName,
-        videoTrack,
-        audioTrack: this.audioEnabled ? this.localMedia.getAudioTrack() : null,
-        preset: getQualityPreset(this.config.quality),
-        isSimulatedCamera: this.localMedia.getIsSimulatedCamera(),
+      if (this.transport) {
+        for (const [peerId, entry] of this.tiles.entries()) {
+          this.transport.detachPeerMedia?.(peerId, entry.video, entry.audio);
+        }
+        try {
+          await this.transport.disconnect();
+        } catch {
+          // Ignore
+        }
+        this.transport = null;
+      }
+
+      const transport = await createPortalTransport(this.config, this.serverConfig, {
+        onStatusChange: (nextStatus, detail) => {
+          if (this.destroyed || this.isSleeping) {
+            return;
+          }
+          this.setStatus(nextStatus, detail);
+          if (nextStatus === 'connected') {
+            this.backoff.reset();
+            this.reconnectingSince = null;
+            this.hideStatusPill();
+            this.gridEl.classList.remove('is-reconnecting');
+            this.updateStandbyVisibility();
+          } else if (nextStatus === 'reconnecting') {
+            if (this.reconnectingSince === null) {
+              this.reconnectingSince = Date.now();
+            }
+            this.gridEl.classList.add('is-reconnecting');
+            this.showStatusPill(detail || 'Reconectando ao portal...', 'warn');
+          } else if (nextStatus === 'error') {
+            this.showStatusPill(detail || 'Falha na conexão do portal', 'error');
+          }
+        },
+        onPeersChange: (nextPeers) => {
+          if (this.destroyed || this.isSleeping) {
+            return;
+          }
+          this.peers = nextPeers;
+          this.renderPeers();
+        },
+        onError: (msg) => {
+          if (!this.destroyed && !this.isSleeping) {
+            this.scheduleReconnect(msg);
+          }
+        },
+        onSignal: (signal) => {
+          if (!this.destroyed && !this.isSleeping) {
+            this.handleIncomingSignal(signal);
+          }
+        },
       });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erro ao conectar ao portal.';
-      if (msg.toLowerCase().includes('chave de acesso') || msg.toLowerCase().includes('unauthorized')) {
-        this.showAuthGate('Chave de acesso inválida ou ausente. Digite a chave correta da escola.');
+
+      if (this.destroyed || this.isSleeping) {
+        await transport.disconnect();
         return;
       }
-      this.scheduleReconnect(msg);
+
+      this.transport = transport;
+      this.setStatus('connecting', 'Conectando ao portal...');
+
+      try {
+        await transport.connect({
+          config: this.config,
+          roomName: this.roomName,
+          videoTrack,
+          audioTrack: this.audioEnabled ? this.localMedia.getAudioTrack() : null,
+          preset: getQualityPreset(this.config.quality),
+          isSimulatedCamera: this.localMedia.getIsSimulatedCamera(),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao conectar ao portal.';
+        if (msg.toLowerCase().includes('chave de acesso') || msg.toLowerCase().includes('unauthorized')) {
+          this.showAuthGate('Chave de acesso inválida ou ausente. Digite a chave correta da escola.');
+          return;
+        }
+        this.scheduleReconnect(msg);
+      }
+    } finally {
+      this.isConnecting = false;
     }
   }
 
@@ -1079,7 +1085,11 @@ export class PortalView {
     } else {
       for (const [peerId, entry] of this.tiles.entries()) {
         entry.tile.classList.remove('is-spotlight');
-        this.transport?.setPeerVideoVisible?.(peerId, true);
+        this.transport?.setPeerVideoVisible?.(
+          peerId,
+          true,
+          this.getDesiredTileQuality(peerId),
+        );
       }
       this.progressBarEl.style.width = '0%';
     }
@@ -1241,6 +1251,7 @@ export class PortalView {
           entry.tile.classList.remove('is-expanding');
         }, 380);
       }
+      this.transport?.setPeerVideoVisible?.(id, true, this.getDesiredTileQuality(id));
     }
     this.emptySlotEl.hidden = true;
     this.updateTileAudioState();
@@ -1268,7 +1279,7 @@ export class PortalView {
     this.backAllBtn.hidden = true;
 
     let idx = 0;
-    for (const entry of this.tiles.values()) {
+    for (const [id, entry] of this.tiles.entries()) {
       entry.tile.classList.remove('is-expanded', 'is-audio-focus', 'is-expanding');
       if (wasExpanded) {
         const delayMs = idx * 45;
@@ -1280,6 +1291,7 @@ export class PortalView {
           entry.tile.classList.remove('is-returning');
         }, 420 + delayMs);
       }
+      this.transport?.setPeerVideoVisible?.(id, true, this.getDesiredTileQuality(id));
       idx += 1;
     }
     const count = Math.min(this.peers.length, 12);
@@ -1310,9 +1322,39 @@ export class PortalView {
     for (const [peerId, entry] of this.tiles.entries()) {
       const isSpotlight = Boolean(activePeer && peerId === activePeer.id);
       entry.tile.classList.toggle('is-spotlight', isSpotlight);
-      this.transport?.setPeerVideoVisible?.(peerId, isSpotlight);
+      this.transport?.setPeerVideoVisible?.(
+        peerId,
+        isSpotlight,
+        isSpotlight ? 'high' : 'low',
+      );
     }
     this.updateIdentityBadge();
+  }
+
+  private getDesiredTileQuality(peerId: string): 'low' | 'medium' | 'high' | 'auto' {
+    if (this.expandedPeerId) {
+      return peerId === this.expandedPeerId ? 'high' : 'low';
+    }
+    const gridResolution = this.config.traffic?.gridResolution ?? '180p';
+    if (gridResolution === '180p') {
+      return 'low';
+    }
+    if (gridResolution === '360p') {
+      return 'medium';
+    }
+    return 'auto';
+  }
+
+  updateDailyNotice(notice: string): void {
+    const trimmed = notice.trim();
+    this.config.traffic = {
+      ...(this.config.traffic ?? DEFAULT_TRAFFIC_SETTINGS),
+      dailyNotice: trimmed,
+    };
+    if (this.slotNoticeEl) {
+      this.slotNoticeEl.textContent = trimmed || 'Aguardando próxima unidade...';
+      this.slotNoticeEl.classList.toggle('has-notice', Boolean(trimmed));
+    }
   }
 
   private updateStandbyCopy(): void {

@@ -12,6 +12,7 @@ export class PortalWatchdog {
   private lastProgressAt = Date.now();
   private stallTriggered = false;
   private consecutiveStalls = 0;
+  private observedPlaybackFrames = false;
 
   private readonly handleOnline = () => {
     this.resetStall();
@@ -38,6 +39,7 @@ export class PortalWatchdog {
     this.stallTriggered = false;
     if (resetCooldown) {
       this.consecutiveStalls = 0;
+      this.observedPlaybackFrames = false;
     }
   }
 
@@ -55,7 +57,15 @@ export class PortalWatchdog {
     }
 
     const now = Date.now();
+    if (totalVideoFrames === 0 && !this.observedPlaybackFrames) {
+      this.lastProgressAt = now;
+      return;
+    }
+
     if (totalVideoFrames > this.lastDecodedFrames) {
+      if (totalVideoFrames > 0) {
+        this.observedPlaybackFrames = true;
+      }
       this.lastDecodedFrames = totalVideoFrames;
       this.lastProgressAt = now;
       this.stallTriggered = false;
@@ -63,7 +73,7 @@ export class PortalWatchdog {
       return;
     }
 
-    const thresholdMs = Math.min(60_000, 15_000 + this.consecutiveStalls * 15_000);
+    const thresholdMs = Math.min(120_000, 45_000 + this.consecutiveStalls * 25_000);
     if (!this.stallTriggered && now - this.lastProgressAt > thresholdMs) {
       this.stallTriggered = true;
       this.consecutiveStalls += 1;

@@ -22,8 +22,8 @@ export const QUALITY_PRESETS: Record<QualityPresetId, QualityPreset> = {
     id: 'eco',
     label: 'Eco (480p · 15 fps)',
     description: 'Consumo mínimo de CPU e banda para links restritos',
-    width: 854,
-    height: 480,
+    width: 768,
+    height: 432,
     frameRate: 15,
     maxBitrate: 500_000,
     simulcastLayers: ['h180', 'h360'],
@@ -70,10 +70,10 @@ export interface AmbientProfileSpec {
 
 export const AMBIENT_PROFILES: Record<AmbientProfileMode, AmbientProfileSpec> = {
   ultra: {
-    maxBitrate: 100_000,
-    maxFramerate: 2,
+    maxBitrate: 150_000,
+    maxFramerate: 5,
     scaleResolutionDownBy: 2,
-    label: 'Econômico (2 fps · 100 kbps)',
+    label: 'Econômico (5 fps · 150 kbps)',
   },
   balanced: {
     maxBitrate: 250_000,
@@ -84,7 +84,7 @@ export const AMBIENT_PROFILES: Record<AmbientProfileMode, AmbientProfileSpec> = 
   smooth: {
     maxBitrate: 450_000,
     maxFramerate: 10,
-    scaleResolutionDownBy: 1.5,
+    scaleResolutionDownBy: 1,
     label: 'Fluido (10 fps · 450 kbps)',
   },
 };
