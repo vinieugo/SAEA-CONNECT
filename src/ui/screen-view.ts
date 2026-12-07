@@ -5,7 +5,7 @@ import {
   type DeviceCredentials,
 } from '../config/device-storage';
 import type { PortalConfig, QualityPresetId, TrafficSettings } from '../types/portal';
-import { ICONS } from './icons';
+import { ICONS, renderBrandLockup } from './icons';
 import { PortalView } from './portal-view';
 
 interface RemoteDeviceConfig {
@@ -108,13 +108,12 @@ export class ScreenView {
     const card = document.createElement('section');
     card.className = 'pairing-card';
 
-    const logo = document.createElement('div');
-    logo.className = 'portal-modal-logo';
-    logo.innerHTML = ICONS.saeaMark;
-
-    const badge = document.createElement('div');
-    badge.className = 'launcher-brand';
-    badge.textContent = 'Portal Escolar SAEA · Pareamento de Tela';
+    const brandHeader = document.createElement('div');
+    brandHeader.className = 'pairing-brand-header';
+    brandHeader.innerHTML = renderBrandLockup({
+      variant: 'hero',
+      subtitle: 'Pareamento de Tela',
+    });
 
     const title = document.createElement('h1');
     title.textContent = 'Vincular esta tela';
@@ -149,7 +148,7 @@ export class ScreenView {
     adminLink.textContent = 'Abrir Painel Admin';
 
     actions.append(refreshBtn, adminLink);
-    card.append(logo, badge, title, subtitle, codeBox, statusLine, actions);
+    card.append(brandHeader, title, subtitle, codeBox, statusLine, actions);
     page.appendChild(card);
     this.host.appendChild(page);
 
@@ -218,7 +217,7 @@ export class ScreenView {
     page.className = 'pairing-page';
     const card = document.createElement('section');
     card.className = 'pairing-card';
-    card.innerHTML = `<div class="launcher-brand">Portal Escolar SAEA</div><h1>Sem conexão com o servidor</h1><p>Esta tela já está vinculada (${creds.deviceId}). Tentando reconectar automaticamente...</p>`;
+    card.innerHTML = `${renderBrandLockup({ variant: 'hero', subtitle: 'Conexão Interrompida' })}<h1>Sem conexão com o servidor</h1><p>Esta tela já está vinculada (${creds.deviceId}). Tentando reconectar automaticamente...</p>`;
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
     retryBtn.className = 'btn btn-primary';

@@ -13,7 +13,7 @@ import type {
   QualityPresetId,
   TrafficSettings,
 } from '../types/portal';
-import { ICONS } from './icons';
+import { ICONS, renderBrandLockup } from './icons';
 
 interface AdminDeviceSummary {
   deviceId: string;
@@ -296,7 +296,7 @@ export class AdminView {
 
     const form = document.createElement('form');
     form.className = 'portal-modal-card';
-    form.innerHTML = `<div class="portal-modal-logo">${ICONS.saeaMark}</div><h2>Painel Administrativo SAEA</h2><p>Informe sua senha de administrador para parear telas, acompanhar o tráfego por hora e gerenciar unidades.</p>`;
+    form.innerHTML = `${renderBrandLockup({ variant: 'hero', subtitle: 'Console Administrativo' })}<p>Informe sua senha de administrador para parear telas, acompanhar o tráfego por hora e gerenciar unidades.</p>`;
 
     const input = document.createElement('input');
     input.type = 'password';
@@ -360,13 +360,10 @@ export class AdminView {
 
     const brandInfo = document.createElement('div');
     brandInfo.className = 'admin-sidebar-brand-info';
-    brandInfo.innerHTML = `
-      <span class="portal-brand-mark">${ICONS.saeaMark}</span>
-      <div>
-        <div class="admin-brand-title"><strong>SAEA</strong> <span>CONNECT</span></div>
-        <div class="admin-brand-sub">Console Administrativo</div>
-      </div>
-    `;
+    brandInfo.innerHTML = renderBrandLockup({
+      variant: 'sidebar',
+      subtitle: 'Console Administrativo',
+    });
 
     const mobileHeaderActions = document.createElement('div');
     mobileHeaderActions.className = 'admin-mobile-header-actions';

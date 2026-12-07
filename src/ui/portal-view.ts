@@ -32,7 +32,7 @@ import type {
 } from '../types/portal';
 import { ControlsHud } from './controls-hud';
 import { DiagnosticsPanel } from './diagnostics-panel';
-import { ICONS } from './icons';
+import { ICONS, renderBrandLockup } from './icons';
 import { SharedCanvasOverlay, TileDrawOverlay } from './shared-canvas';
 import { fetchUnitWeather } from './weather-badge';
 
@@ -422,7 +422,7 @@ export class PortalView {
 
     const topbarBrand = document.createElement('div');
     topbarBrand.className = 'portal-topbar-brand';
-    topbarBrand.innerHTML = `<span class="portal-brand-mark">${ICONS.saeaMark}</span><span class="portal-brand-text"><strong>SAEA</strong> CONNECT</span>`;
+    topbarBrand.innerHTML = renderBrandLockup({ variant: 'topbar' });
 
     this.backAllBtn = document.createElement('button');
     this.backAllBtn.type = 'button';
@@ -494,7 +494,12 @@ export class PortalView {
     this.slotNoticeEl.textContent = configuredNotice || 'Aguardando próxima unidade...';
     this.slotNoticeEl.classList.toggle('has-notice', Boolean(configuredNotice));
 
-    slotContent.append(this.slotClockEl, this.slotDateEl, this.slotNoticeEl);
+    const slotBrand = document.createElement('div');
+    slotBrand.className = 'portal-slot-brand';
+    slotBrand.innerHTML =
+      '<span class="saea-wordmark-saea">SAEA</span> <span class="saea-wordmark-connect">Connect</span>';
+
+    slotContent.append(this.slotClockEl, this.slotDateEl, this.slotNoticeEl, slotBrand);
     this.emptySlotEl.append(slotWatermark, slotContent);
     this.gridEl.appendChild(this.emptySlotEl);
 
@@ -505,6 +510,11 @@ export class PortalView {
     const emblem = document.createElement('div');
     emblem.className = 'portal-standby-emblem';
     emblem.innerHTML = ICONS.saeaMark;
+
+    const standbyBrand = document.createElement('div');
+    standbyBrand.className = 'portal-standby-brand';
+    standbyBrand.innerHTML =
+      '<span class="saea-wordmark"><span class="saea-wordmark-saea">SAEA</span><span class="saea-wordmark-connect">Connect</span></span>';
 
     const eyebrow = document.createElement('div');
     eyebrow.className = 'portal-standby-eyebrow';
@@ -530,6 +540,7 @@ export class PortalView {
 
     this.standbyEl.append(
       emblem,
+      standbyBrand,
       eyebrow,
       this.standbyTitleEl,
       this.standbySubEl,

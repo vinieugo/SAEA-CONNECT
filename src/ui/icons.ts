@@ -23,3 +23,33 @@ export const ICONS = {
   barChart: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="20" x2="12" y2="10"/><line x1="18" y1="20" x2="18" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/><line x1="3" y1="20" x2="21" y2="20"/></svg>`,
   pen: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
 };
+
+export interface BrandLockupOptions {
+  variant: 'topbar' | 'sidebar' | 'hero';
+  subtitle?: string;
+}
+
+export function renderBrandLockup({ variant, subtitle }: BrandLockupOptions): string {
+  const wordmark = `<span class="saea-wordmark"><span class="saea-wordmark-saea">SAEA</span><span class="saea-wordmark-connect">Connect</span></span>`;
+
+  if (variant === 'hero') {
+    return `<div class="saea-lockup saea-lockup--hero">
+      <span class="saea-lockup-mark">${ICONS.saeaMark}</span>
+      ${wordmark}
+      ${
+        subtitle
+          ? `<span class="saea-lockup-rule-h" aria-hidden="true"></span><span class="saea-lockup-sub">${subtitle}</span>`
+          : ''
+      }
+    </div>`;
+  }
+
+  return `<div class="saea-lockup saea-lockup--${variant}">
+    <span class="saea-lockup-mark">${ICONS.saeaMark}</span>
+    <span class="saea-lockup-rule" aria-hidden="true"></span>
+    <div class="saea-lockup-body">
+      ${wordmark}
+      ${subtitle ? `<span class="saea-lockup-sub">${subtitle}</span>` : ''}
+    </div>
+  </div>`;
+}
