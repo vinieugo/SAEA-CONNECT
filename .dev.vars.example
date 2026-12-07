@@ -4,6 +4,7 @@
 PORTAL_TRANSPORT=auto
 PORTAL_DEFAULT_QUALITY=balanced
 PORTAL_ALLOWED_ORIGIN=*
+PORTAL_ADMIN_KEY=
 PORTAL_ACCESS_KEY=
 
 # Descomente e preencha para testar com LiveKit localmente:

@@ -20,6 +20,7 @@ import type { PortalTransport } from '../transport/types';
 import type {
   ConnectionStatus,
   DiagnosticsSnapshot,
+  DrawSegment,
   FitMode,
   PortalConfig,
   PortalMode,
@@ -32,6 +33,7 @@ import type {
 import { ControlsHud } from './controls-hud';
 import { DiagnosticsPanel } from './diagnostics-panel';
 import { ICONS } from './icons';
+import { SharedCanvasOverlay, TileDrawOverlay } from './shared-canvas';
 import { fetchUnitWeather } from './weather-badge';
 
 interface TileEntry {
@@ -42,6 +44,7 @@ interface TileEntry {
   labelText: HTMLElement;
   placeholderTitle: HTMLElement;
   reactionsLayer: HTMLElement;
+  drawOverlay: TileDrawOverlay;
   trackSignature: string;
   ready: boolean;
   usesManagedAttachment: boolean;
@@ -71,6 +74,9 @@ export class PortalView {
   private stageEl!: HTMLElement;
   private gridEl!: HTMLElement;
   private emptySlotEl!: HTMLElement;
+  private slotClockEl!: HTMLElement;
+  private slotDateEl!: HTMLElement;
+  private slotNoticeEl!: HTMLElement;
   private standbyEl!: HTMLElement;
   private standbyTitleEl!: HTMLElement;
   private standbySubEl!: HTMLElement;
@@ -94,6 +100,7 @@ export class PortalView {
 
   private hud!: ControlsHud;
   private diagnostics!: DiagnosticsPanel;
+  private sharedCanvas: SharedCanvasOverlay | null = null;
   private localMedia!: LocalMediaManager;
   private presenceDetector: PresenceDetector | null = null;
   private watchdog!: PortalWatchdog;
@@ -149,6 +156,9 @@ export class PortalView {
       this.hud.setDrawerOpen(false);
       this.diagnostics.setOpen(false);
       this.hud.setDiagnosticsActive(false);
+      if (this.sharedCanvas?.isActive()) {
+        this.sharedCanvas.setActive(false);
+      }
       return;
     }
 
@@ -160,6 +170,9 @@ export class PortalView {
     if (key === 'm') {
       event.preventDefault();
       void this.toggleAudio();
+    } else if (key === 'b') {
+      event.preventDefault();
+      this.sharedCanvas?.toggle();
     } else if (key === 'f') {
       event.preventDefault();
       void this.toggleFullscreen();
@@ -391,6 +404,8 @@ export class PortalView {
     void this.wakeLock.destroy();
     void this.transport?.disconnect();
     this.localMedia?.destroy();
+    this.sharedCanvas?.destroy();
+    this.sharedCanvas = null;
     this.hud?.destroy();
     this.diagnostics?.destroy();
   }
@@ -445,7 +460,7 @@ export class PortalView {
     );
     topbarRight.appendChild(this.badgeEl);
 
-    this.topbarEl.append(topbarBrand, this.backAllBtn, topbarRight);
+    this.topbarEl.append(topbarBrand, topbarRight);
 
     this.stageEl = document.createElement('section');
     this.stageEl.className = 'portal-stage';
@@ -455,26 +470,41 @@ export class PortalView {
     this.gridEl.className = 'portal-grid';
     this.gridEl.dataset.count = '0';
 
-    // Slot vazio institucional com marca d'água SAEA (mantém grade 2x2 simétrica com 3 telas)
+    // Slot institucional com Mural do Dia (mantém grade 2x2 simétrica com 3 ou 5 telas)
     this.emptySlotEl = document.createElement('div');
     this.emptySlotEl.className = 'portal-slot-empty';
     this.emptySlotEl.hidden = true;
-    this.emptySlotEl.innerHTML = `<div class="portal-slot-watermark">${ICONS.slotWatermark}</div>`;
+
+    const slotWatermark = document.createElement('div');
+    slotWatermark.className = 'portal-slot-watermark';
+    slotWatermark.innerHTML = ICONS.slotWatermark;
+
+    const slotContent = document.createElement('div');
+    slotContent.className = 'portal-slot-content';
+
+    this.slotClockEl = document.createElement('div');
+    this.slotClockEl.className = 'portal-slot-clock';
+
+    this.slotDateEl = document.createElement('div');
+    this.slotDateEl.className = 'portal-slot-date';
+
+    this.slotNoticeEl = document.createElement('div');
+    this.slotNoticeEl.className = 'portal-slot-notice';
+    const configuredNotice = this.config.traffic?.dailyNotice?.trim();
+    this.slotNoticeEl.textContent = configuredNotice || 'Aguardando próxima unidade...';
+    this.slotNoticeEl.classList.toggle('has-notice', Boolean(configuredNotice));
+
+    slotContent.append(this.slotClockEl, this.slotDateEl, this.slotNoticeEl);
+    this.emptySlotEl.append(slotWatermark, slotContent);
     this.gridEl.appendChild(this.emptySlotEl);
 
     // Tela Standby minimalista (estilo portal visual contínuo)
     this.standbyEl = document.createElement('div');
     this.standbyEl.className = 'portal-standby';
 
-    const ringWrap = document.createElement('div');
-    ringWrap.className = 'portal-ring-wrap';
-    const ringInner = document.createElement('div');
-    ringInner.className = 'portal-ring';
-    const ringOuter = document.createElement('div');
-    ringOuter.className = 'portal-ring portal-ring--outer';
-    const ringCore = document.createElement('div');
-    ringCore.className = 'portal-ring-core';
-    ringWrap.append(ringOuter, ringInner, ringCore);
+    const emblem = document.createElement('div');
+    emblem.className = 'portal-standby-emblem';
+    emblem.innerHTML = ICONS.saeaMark;
 
     const eyebrow = document.createElement('div');
     eyebrow.className = 'portal-standby-eyebrow';
@@ -499,7 +529,7 @@ export class PortalView {
     });
 
     this.standbyEl.append(
-      ringWrap,
+      emblem,
       eyebrow,
       this.standbyTitleEl,
       this.standbySubEl,
@@ -581,9 +611,29 @@ export class PortalView {
     this.authOverlayEl.appendChild(authForm);
 
     this.stageEl.append(this.gridEl, this.standbyEl, this.progressWrapEl);
+
+    this.sharedCanvas = new SharedCanvasOverlay({
+      host: this.stageEl,
+      onSendSegments: (segments) => {
+        if (this.isSleeping || this.isPrivacyPaused) {
+          return;
+        }
+        void this.transport?.sendSignal?.({
+          type: 'draw',
+          segments,
+          fromUnit: this.config.unit,
+          fromName: this.config.unitName,
+          sentAt: Date.now(),
+        });
+      },
+      onActiveChange: (active) => {
+        this.hud?.setDrawState(active);
+      },
+    });
     this.rootEl.append(
       this.topbarEl,
       this.stageEl,
+      this.backAllBtn,
       this.waveOverlayEl,
       this.reactionsLayerEl,
       this.privacyOverlayEl,
@@ -613,6 +663,12 @@ export class PortalView {
         },
         onReaction: (emoji) => {
           void this.handleSendReaction(emoji);
+        },
+        onGreeting: (text) => {
+          void this.handleSendGreeting(text);
+        },
+        onToggleDraw: () => {
+          this.sharedCanvas?.toggle();
         },
         onTogglePttMode: (enabled) => {
           this.config.pushToTalk = enabled;
@@ -886,6 +942,10 @@ export class PortalView {
         const reactionsLayer = document.createElement('div');
         reactionsLayer.className = 'portal-tile-reactions';
 
+        const presenceBadge = document.createElement('span');
+        presenceBadge.className = 'portal-tile-presence';
+        presenceBadge.textContent = 'Alguém na tela';
+
         const label = document.createElement('span');
         label.className = 'portal-tile-label';
         const liveDot = document.createElement('span');
@@ -895,11 +955,18 @@ export class PortalView {
         const labelText = document.createElement('span');
         label.append(liveDot, labelText, audioDot);
 
-        tile.append(video, audio, placeholder, reactionsLayer, label);
-        tile.addEventListener('click', () => {
+        tile.append(video, audio, placeholder, reactionsLayer, presenceBadge, label);
+        tile.classList.add('is-entering');
+        window.setTimeout(() => {
+          tile.classList.remove('is-entering');
+        }, 420);
+        tile.addEventListener('click', (event) => {
+          this.spawnTileRipple(tile, event);
           this.handleTileTap(peer.id);
         });
         this.gridEl.insertBefore(tile, this.emptySlotEl);
+
+        const drawOverlay = new TileDrawOverlay(tile);
 
         entry = {
           tile,
@@ -909,6 +976,7 @@ export class PortalView {
           labelText,
           placeholderTitle,
           reactionsLayer,
+          drawOverlay,
           trackSignature: '',
           ready: false,
           usesManagedAttachment: false,
@@ -966,13 +1034,22 @@ export class PortalView {
 
     this.updateTileAudioState();
 
-    const count = Math.min(Math.max(this.peers.length, preserveFrameBriefly ? this.tiles.size : 0), 6);
+    const count = Math.min(Math.max(this.peers.length, preserveFrameBriefly ? this.tiles.size : 0), 12);
     this.gridEl.dataset.count = String(count);
 
     const showEmptySlot =
-      !this.expandedPeerId && (count === 3 || count === 5);
+      !this.expandedPeerId &&
+      (count === 3 || count === 5 || count === 8 || count === 11);
     this.emptySlotEl.hidden = !showEmptySlot;
     this.gridEl.classList.toggle('has-expanded', Boolean(this.expandedPeerId));
+    if (this.expandedPeerId) {
+      this.gridEl.style.setProperty(
+        '--expanded-rail-rows',
+        String(Math.max(1, this.tiles.size - 1)),
+      );
+    } else {
+      this.gridEl.style.removeProperty('--expanded-rail-rows');
+    }
     this.backAllBtn.hidden = !this.expandedPeerId;
 
     const isCarousel =
@@ -1082,6 +1159,7 @@ export class PortalView {
       entry.readyFallbackTimer = null;
     }
     this.transport?.detachPeerMedia?.(peerId, entry.video, entry.audio);
+    entry.drawOverlay.destroy();
     entry.video.srcObject = null;
     entry.audio.srcObject = null;
     entry.tile.remove();
@@ -1133,11 +1211,25 @@ export class PortalView {
     this.expandedPeerId = peerId;
     this.focusedAudioPeerId = peerId;
     this.gridEl.classList.add('has-expanded');
+    this.gridEl.style.setProperty(
+      '--expanded-rail-rows',
+      String(Math.max(1, this.tiles.size - 1)),
+    );
     this.backAllBtn.hidden = false;
 
     for (const [id, entry] of this.tiles.entries()) {
-      entry.tile.classList.toggle('is-expanded', id === peerId);
-      entry.tile.classList.toggle('is-audio-focus', id === peerId);
+      const selected = id === peerId;
+      entry.tile.classList.toggle('is-expanded', selected);
+      entry.tile.classList.toggle('is-audio-focus', selected);
+      entry.tile.classList.remove('is-returning');
+      if (selected) {
+        entry.tile.classList.remove('is-expanding');
+        void entry.tile.offsetWidth;
+        entry.tile.classList.add('is-expanding');
+        window.setTimeout(() => {
+          entry.tile.classList.remove('is-expanding');
+        }, 380);
+      }
     }
     this.emptySlotEl.hidden = true;
     this.updateTileAudioState();
@@ -1153,6 +1245,7 @@ export class PortalView {
   }
 
   private clearExpandedPeer(): void {
+    const wasExpanded = Boolean(this.expandedPeerId);
     if (this.expandedAutoReturnTimer !== null) {
       window.clearTimeout(this.expandedAutoReturnTimer);
       this.expandedAutoReturnTimer = null;
@@ -1160,15 +1253,45 @@ export class PortalView {
     this.expandedPeerId = null;
     this.focusedAudioPeerId = null;
     this.gridEl.classList.remove('has-expanded');
+    this.gridEl.style.removeProperty('--expanded-rail-rows');
     this.backAllBtn.hidden = true;
 
+    let idx = 0;
     for (const entry of this.tiles.values()) {
-      entry.tile.classList.remove('is-expanded', 'is-audio-focus');
+      entry.tile.classList.remove('is-expanded', 'is-audio-focus', 'is-expanding');
+      if (wasExpanded) {
+        const delayMs = idx * 45;
+        entry.tile.style.setProperty('--stagger-delay', `${delayMs}ms`);
+        entry.tile.classList.remove('is-returning');
+        void entry.tile.offsetWidth;
+        entry.tile.classList.add('is-returning');
+        window.setTimeout(() => {
+          entry.tile.classList.remove('is-returning');
+        }, 420 + delayMs);
+      }
+      idx += 1;
     }
-    const count = Math.min(this.peers.length, 6);
-    this.emptySlotEl.hidden = !(count === 3 || count === 5);
+    const count = Math.min(this.peers.length, 12);
+    this.emptySlotEl.hidden = !(count === 3 || count === 5 || count === 8 || count === 11);
     this.updateTileAudioState();
     void this.refreshWeatherBadge();
+  }
+
+  private spawnTileRipple(tile: HTMLElement, event: MouseEvent): void {
+    if (this.destroyed) {
+      return;
+    }
+    const rect = tile.getBoundingClientRect();
+    const x = event.clientX > 0 ? event.clientX - rect.left : rect.width / 2;
+    const y = event.clientY > 0 ? event.clientY - rect.top : rect.height / 2;
+    const ripple = document.createElement('span');
+    ripple.className = 'portal-tile-ripple';
+    ripple.style.left = `${x.toFixed(1)}px`;
+    ripple.style.top = `${y.toFixed(1)}px`;
+    const cleanup = () => ripple.remove();
+    ripple.addEventListener('animationend', cleanup, { once: true });
+    window.setTimeout(cleanup, 600);
+    tile.appendChild(ripple);
   }
 
   private applyCarouselSpotlight(): void {
@@ -1348,6 +1471,16 @@ export class PortalView {
       return;
     }
 
+    if (signal.type === 'greeting') {
+      this.spawnGreetingOnUnit(signal.fromUnit, signal.fromName, signal.text);
+      return;
+    }
+
+    if (signal.type === 'draw') {
+      this.drawSegmentsOnUnit(signal.fromUnit, signal.segments);
+      return;
+    }
+
     if (signal.type !== 'wave') {
       return;
     }
@@ -1392,6 +1525,82 @@ export class PortalView {
     } catch {
       // Ignore transient data packet failure
     }
+  }
+
+  private async handleSendGreeting(text: string): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastReactionSentAt < 3000 || this.isSleeping || this.isPrivacyPaused) {
+      return;
+    }
+    this.lastReactionSentAt = now;
+    this.hud.startReactionCooldown(3000);
+    this.spawnGreetingBubble(text, this.config.unitName, this.reactionsLayerEl);
+
+    try {
+      await this.transport?.sendSignal?.({
+        type: 'greeting',
+        text,
+        fromUnit: this.config.unit,
+        fromName: this.config.unitName,
+        sentAt: now,
+      });
+    } catch {
+      // Ignore transient data packet failure
+    }
+  }
+
+  private spawnGreetingOnUnit(fromUnit: string, fromName: string, text: string): void {
+    const targetUnit = fromUnit.trim().toLowerCase();
+    let matchedAny = false;
+
+    for (const [peerId, entry] of this.tiles.entries()) {
+      if (peerId.split('#')[0].toLowerCase() === targetUnit) {
+        matchedAny = true;
+        this.spawnGreetingBubble(text, fromName, entry.reactionsLayer);
+        entry.tile.classList.remove('is-reacting');
+        void entry.tile.offsetWidth;
+        entry.tile.classList.add('is-reacting');
+        window.setTimeout(() => {
+          entry.tile.classList.remove('is-reacting');
+        }, 1400);
+      }
+    }
+
+    if (!matchedAny) {
+      this.spawnGreetingBubble(text, fromName, this.reactionsLayerEl);
+    }
+  }
+
+  private drawSegmentsOnUnit(fromUnit: string, segments: DrawSegment[]): void {
+    const targetUnit = fromUnit.trim().toLowerCase();
+    for (const [peerId, entry] of this.tiles.entries()) {
+      if (peerId.split('#')[0].toLowerCase() === targetUnit) {
+        entry.drawOverlay.addSegments(segments);
+      }
+    }
+  }
+
+  private spawnGreetingBubble(
+    text: string,
+    fromName: string,
+    container: HTMLElement = this.reactionsLayerEl,
+  ): void {
+    if (!container || this.destroyed) {
+      return;
+    }
+    const bubble = document.createElement('div');
+    bubble.className = 'portal-tile-greeting';
+    const senderEl = document.createElement('span');
+    senderEl.className = 'portal-tile-greeting-sender';
+    senderEl.textContent = fromName.toUpperCase();
+    const msgEl = document.createElement('strong');
+    msgEl.textContent = text;
+    bubble.append(senderEl, msgEl);
+
+    const cleanup = () => bubble.remove();
+    bubble.addEventListener('animationend', cleanup, { once: true });
+    window.setTimeout(cleanup, 5200);
+    container.appendChild(bubble);
   }
 
   private spawnReactionOnUnit(
@@ -2001,5 +2210,44 @@ export class PortalView {
     }
     this.badgeClockEl.textContent = nowText;
     this.standbyClockEl.textContent = nowText;
+    if (this.slotClockEl) {
+      this.slotClockEl.textContent = nowText;
+    }
+    if (this.slotDateEl) {
+      try {
+        this.slotDateEl.textContent = new Date().toLocaleDateString('pt-BR', {
+          weekday: 'long',
+          day: 'numeric',
+          month: 'long',
+          ...(this.activeTimezone ? { timeZone: this.activeTimezone } : {}),
+        });
+      } catch {
+        this.slotDateEl.textContent = new Date().toLocaleDateString('pt-BR', {
+          weekday: 'long',
+          day: 'numeric',
+          month: 'long',
+        });
+      }
+    }
+  }
+
+  async sampleTrafficRates(): Promise<{
+    inboundKbps: number;
+    outboundKbps: number;
+    peerCount: number;
+  }> {
+    if (!this.transport || this.status !== 'connected') {
+      return { inboundKbps: 0, outboundKbps: 0, peerCount: this.peers.length };
+    }
+    try {
+      const stats = await this.transport.collectStats();
+      return {
+        inboundKbps: Math.max(0, stats.inboundKbps ?? 0),
+        outboundKbps: Math.max(0, stats.outboundKbps ?? 0),
+        peerCount: this.peers.length,
+      };
+    } catch {
+      return { inboundKbps: 0, outboundKbps: 0, peerCount: this.peers.length };
+    }
   }
 }

@@ -1,6 +1,8 @@
 import { type PortalEnv } from '../../_lib/env';
 import { jsonResponse } from '../../_lib/http';
 import {
+  getDailyTrafficMetricsFromKv,
+  getTrafficSettingsFromKv,
   listDevicesFromKv,
   listUnitsFromKv,
   verifyAdminRequest,
@@ -11,9 +13,11 @@ export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
     return jsonResponse({ error: 'UNAUTHORIZED', message: 'Senha de administrador inválida.' }, 401);
   }
 
-  const [devices, units] = await Promise.all([
+  const [devices, units, traffic, metrics] = await Promise.all([
     listDevicesFromKv(context.env),
     listUnitsFromKv(context.env),
+    getTrafficSettingsFromKv(context.env),
+    getDailyTrafficMetricsFromKv(context.env),
   ]);
 
   const now = Date.now();
@@ -31,10 +35,10 @@ export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
     pushToTalk: Boolean(d.pushToTalk),
     createdAt: d.createdAt,
     lastSeenAt: d.lastSeenAt,
-    online: now - d.lastSeenAt < 65_000,
+    online: now - d.lastSeenAt < 1_260_000,
     revoked: d.revoked,
     configVersion: d.configVersion,
   }));
 
-  return jsonResponse({ devices: sanitized, units });
+  return jsonResponse({ devices: sanitized, units, traffic, metrics });
 };

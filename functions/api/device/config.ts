@@ -1,6 +1,7 @@
 import { type PortalEnv } from '../../_lib/env';
 import { jsonResponse } from '../../_lib/http';
 import {
+  getTrafficSettingsFromKv,
   listUnitsFromKv,
   saveDeviceToKv,
   verifyDeviceCredentials,
@@ -30,14 +31,17 @@ export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
     );
   }
 
-  // Atualiza heartbeat no máximo a cada 30s para economizar escritas no KV
+  // Atualiza heartbeat no máximo a cada 20 min para manter KV dentro do plano gratuito
   const now = Date.now();
-  if (now - device.lastSeenAt > 30_000) {
+  if (now - device.lastSeenAt > 1_200_000) {
     device.lastSeenAt = now;
     await saveDeviceToKv(env, device);
   }
 
-  const units = await listUnitsFromKv(env);
+  const [units, traffic] = await Promise.all([
+    listUnitsFromKv(env),
+    getTrafficSettingsFromKv(env),
+  ]);
   const unitName = units.find((u) => u.id === device.unitId)?.name ?? device.unitId;
   const peerName = device.peerUnitId
     ? (units.find((u) => u.id === device.peerUnitId)?.name ?? device.peerUnitId)
@@ -57,5 +61,6 @@ export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
     activeHours: device.activeHours,
     pushToTalk: Boolean(device.pushToTalk),
     configVersion: device.configVersion,
+    traffic,
   });
 };

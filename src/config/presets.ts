@@ -1,6 +1,10 @@
-import type { QualityPresetId } from '../types/portal';
+import type {
+  AmbientProfileMode,
+  QualityPresetId,
+  TrafficSettings,
+} from '../types/portal';
 
-export type SimulcastLayerKey = 'h360' | 'h720' | 'h1080';
+export type SimulcastLayerKey = 'h180' | 'h360' | 'h720' | 'h1080';
 
 export interface QualityPreset {
   id: QualityPresetId;
@@ -22,7 +26,7 @@ export const QUALITY_PRESETS: Record<QualityPresetId, QualityPreset> = {
     height: 480,
     frameRate: 15,
     maxBitrate: 500_000,
-    simulcastLayers: ['h360'],
+    simulcastLayers: ['h180', 'h360'],
   },
   balanced: {
     id: 'balanced',
@@ -32,7 +36,7 @@ export const QUALITY_PRESETS: Record<QualityPresetId, QualityPreset> = {
     height: 720,
     frameRate: 30,
     maxBitrate: 1_500_000,
-    simulcastLayers: ['h360', 'h720'],
+    simulcastLayers: ['h180', 'h360', 'h720'],
   },
   hd: {
     id: 'hd',
@@ -42,7 +46,46 @@ export const QUALITY_PRESETS: Record<QualityPresetId, QualityPreset> = {
     height: 1080,
     frameRate: 30,
     maxBitrate: 2_800_000,
-    simulcastLayers: ['h360', 'h720', 'h1080'],
+    simulcastLayers: ['h180', 'h360', 'h720', 'h1080'],
+  },
+};
+
+export const DEFAULT_TRAFFIC_SETTINGS: TrafficSettings = {
+  gridResolution: '180p',
+  expandedQuality: 'balanced',
+  presenceAdaptive: true,
+  ambientProfile: 'ultra',
+  defaultActiveHours: '07:00-18:00',
+  dailyNotice: '',
+  version: 1,
+  updatedAt: 0,
+};
+
+export interface AmbientProfileSpec {
+  maxBitrate: number;
+  maxFramerate: number;
+  scaleResolutionDownBy: number;
+  label: string;
+}
+
+export const AMBIENT_PROFILES: Record<AmbientProfileMode, AmbientProfileSpec> = {
+  ultra: {
+    maxBitrate: 100_000,
+    maxFramerate: 2,
+    scaleResolutionDownBy: 2,
+    label: 'Econômico (2 fps · 100 kbps)',
+  },
+  balanced: {
+    maxBitrate: 250_000,
+    maxFramerate: 5,
+    scaleResolutionDownBy: 2,
+    label: 'Moderado (5 fps · 250 kbps)',
+  },
+  smooth: {
+    maxBitrate: 450_000,
+    maxFramerate: 10,
+    scaleResolutionDownBy: 1.5,
+    label: 'Fluido (10 fps · 450 kbps)',
   },
 };
 

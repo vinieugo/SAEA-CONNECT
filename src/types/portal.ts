@@ -1,10 +1,46 @@
 export type PortalMode = 'mirror' | 'grid';
 export type QualityPresetId = 'eco' | 'balanced' | 'hd';
+export type GridResolutionMode = '180p' | '360p' | '720p';
+export type AmbientProfileMode = 'ultra' | 'balanced' | 'smooth';
 export type TransportMode = 'auto' | 'livekit' | 'cloudflare' | 'local';
 export type ResolvedTransport = 'livekit' | 'cloudflare' | 'local';
 export type FitMode = 'cover' | 'contain';
 export type VideoCodecPreference = 'h264' | 'vp8' | 'vp9';
 export type ReactionEmoji = '👋' | '❤️' | '⭐' | '😂';
+export type DrawColor = '#ffffff' | '#38bdf8' | '#34d399' | '#fbbf24';
+
+export interface DrawSegment {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  color: DrawColor;
+}
+
+export interface TrafficSettings {
+  gridResolution: GridResolutionMode;
+  expandedQuality: QualityPresetId;
+  presenceAdaptive: boolean;
+  ambientProfile: AmbientProfileMode;
+  defaultActiveHours: string;
+  dailyNotice?: string;
+  version: number;
+  updatedAt: number;
+}
+
+export interface HourlyTrafficBucket {
+  hour: number;
+  rxBytes: number;
+  txBytes: number;
+  activeSeconds: number;
+  deviceIds: string[];
+}
+
+export interface DailyTrafficMetrics {
+  date: string;
+  updatedAt: number;
+  hours: HourlyTrafficBucket[];
+}
 
 export type PortalSignal =
   | {
@@ -23,6 +59,20 @@ export type PortalSignal =
   | {
       type: 'reaction';
       emoji: ReactionEmoji;
+      fromUnit: string;
+      fromName: string;
+      sentAt: number;
+    }
+  | {
+      type: 'greeting';
+      text: string;
+      fromUnit: string;
+      fromName: string;
+      sentAt: number;
+    }
+  | {
+      type: 'draw';
+      segments: DrawSegment[];
       fromUnit: string;
       fromName: string;
       sentAt: number;
@@ -59,6 +109,7 @@ export interface PortalConfig {
   deviceId?: string;
   deviceToken?: string;
   demoCamera: boolean;
+  traffic?: TrafficSettings;
 }
 
 export interface RemotePeerFeed {

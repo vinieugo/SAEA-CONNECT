@@ -12,6 +12,8 @@ export interface HudCallbacks {
   onToggleAudio: () => void;
   onWave: () => void;
   onReaction: (emoji: ReactionEmoji) => void;
+  onGreeting: (text: string) => void;
+  onToggleDraw: () => void;
   onTogglePttMode: (enabled: boolean) => void;
   onPttPress: () => void;
   onPttRelease: () => void;
@@ -40,8 +42,12 @@ export class ControlsHud {
   private readonly audioBtn: HTMLButtonElement;
   private readonly audioIconWrap: HTMLSpanElement;
   private readonly audioCountdownEl: HTMLSpanElement;
+  private readonly audioLabelEl: HTMLSpanElement;
   private readonly reactionToggleBtn: HTMLButtonElement;
+  private readonly drawBtn: HTMLButtonElement;
+  private readonly drawLabelEl: HTMLSpanElement;
   private readonly privacyBtn: HTMLButtonElement;
+  private readonly privacyLabelEl: HTMLSpanElement;
   private readonly setupBtn: HTMLButtonElement;
 
   private readonly diagChipBtn: HTMLButtonElement;
@@ -227,9 +233,12 @@ export class ControlsHud {
 
     this.drawerEl.append(actions, shortcuts);
 
-    // Popover limpo de reações (abre acima do dock ao tocar no botão de reações)
+    // Popover limpo de reações e saudações rápidas (abre acima do dock)
     this.reactionsBarEl = document.createElement('div');
     this.reactionsBarEl.className = 'portal-reactions-bar';
+
+    const emojiRow = document.createElement('div');
+    emojiRow.className = 'portal-emojis-row';
     const reactionList: ReactionEmoji[] = ['👋', '❤️', '⭐', '😂'];
     for (const emoji of reactionList) {
       const rBtn = document.createElement('button');
@@ -242,8 +251,26 @@ export class ControlsHud {
         this.setReactionsOpen(false);
       });
       this.reactionBtns.push(rBtn);
-      this.reactionsBarEl.appendChild(rBtn);
+      emojiRow.appendChild(rBtn);
     }
+
+    const greetingsRow = document.createElement('div');
+    greetingsRow.className = 'portal-greetings-row';
+    const quickGreetings = ['Bom dia!', 'Bom intervalo!', 'Tudo bem aí?', 'Parabéns!'];
+    for (const phrase of quickGreetings) {
+      const gBtn = document.createElement('button');
+      gBtn.type = 'button';
+      gBtn.className = 'greeting-chip-btn';
+      gBtn.textContent = phrase;
+      gBtn.addEventListener('click', () => {
+        this.callbacks.onGreeting(phrase);
+        this.setReactionsOpen(false);
+      });
+      this.reactionBtns.push(gBtn);
+      greetingsRow.appendChild(gBtn);
+    }
+
+    this.reactionsBarEl.append(emojiRow, greetingsRow);
 
     // Dock inferior minimalista com botões circulares (padrão institucional SAEA CONNECT)
     const bar = document.createElement('div');
@@ -265,10 +292,20 @@ export class ControlsHud {
     this.reactionToggleBtn = document.createElement('button');
     this.reactionToggleBtn.type = 'button';
     this.reactionToggleBtn.className = 'hud-circle-btn';
-    this.reactionToggleBtn.title = 'Enviar reação para as outras escolas';
+    this.reactionToggleBtn.title = 'Enviar reação ou saudação para as outras escolas';
     this.reactionToggleBtn.innerHTML = `<span class="hud-circle-icon">${ICONS.smile}</span>`;
     this.reactionToggleBtn.addEventListener('click', () => {
       this.setReactionsOpen(!this.reactionsOpen);
+    });
+
+    this.drawBtn = document.createElement('button');
+    this.drawBtn.type = 'button';
+    this.drawBtn.className = 'hud-circle-btn';
+    this.drawBtn.title = 'Desenhar na tela (B)';
+    this.drawBtn.innerHTML = `<span class="hud-circle-icon">${ICONS.pen}</span>`;
+    this.drawBtn.addEventListener('click', () => {
+      this.setReactionsOpen(false);
+      this.callbacks.onToggleDraw();
     });
 
     this.privacyBtn = document.createElement('button');
@@ -285,11 +322,21 @@ export class ControlsHud {
     this.setupBtn.innerHTML = `<span class="hud-circle-icon">${ICONS.sliders}</span>`;
     this.setupBtn.addEventListener('click', () => this.setDrawerOpen(!this.drawerOpen));
 
+    const audioItem = this.wrapDockItem(this.audioBtn, 'Falar');
+    this.audioLabelEl = audioItem.labelEl;
+    const reactionItem = this.wrapDockItem(this.reactionToggleBtn, 'Reagir');
+    const drawItem = this.wrapDockItem(this.drawBtn, 'Desenhar');
+    this.drawLabelEl = drawItem.labelEl;
+    const privacyItem = this.wrapDockItem(this.privacyBtn, 'Pausar');
+    this.privacyLabelEl = privacyItem.labelEl;
+    const setupItem = this.wrapDockItem(this.setupBtn, 'Ajustes');
+
     bar.append(
-      this.audioBtn,
-      this.reactionToggleBtn,
-      this.privacyBtn,
-      this.setupBtn,
+      audioItem.el,
+      reactionItem.el,
+      drawItem.el,
+      privacyItem.el,
+      setupItem.el,
     );
 
     // Botão touch "Segure para falar" (opcional)
@@ -395,6 +442,7 @@ export class ControlsHud {
   setAudioState(enabled: boolean, remainingSeconds?: number): void {
     this.audioBtn.classList.toggle('is-audio-live', enabled);
     this.audioIconWrap.innerHTML = enabled ? ICONS.micOn : ICONS.micOff;
+    this.audioLabelEl.textContent = enabled ? 'No ar' : 'Falar';
     if (enabled && remainingSeconds && remainingSeconds > 0) {
       this.audioCountdownEl.textContent = `${remainingSeconds}s`;
       this.audioCountdownEl.hidden = false;
@@ -423,6 +471,12 @@ export class ControlsHud {
 
   setPrivacyState(paused: boolean): void {
     this.privacyBtn.classList.toggle('is-privacy-paused', paused);
+    this.privacyLabelEl.textContent = paused ? 'Pausado' : 'Pausar';
+  }
+
+  setDrawState(active: boolean): void {
+    this.drawBtn.classList.toggle('is-draw-active', active);
+    this.drawLabelEl.textContent = active ? 'Sair' : 'Desenhar';
   }
 
   setPttMode(enabled: boolean): void {
@@ -518,6 +572,19 @@ export class ControlsHud {
     window.removeEventListener('keydown', this.onActivity);
     this.pttHoldBtn.remove();
     this.hudEl.remove();
+  }
+
+  private wrapDockItem(
+    button: HTMLButtonElement,
+    labelText: string,
+  ): { el: HTMLElement; labelEl: HTMLSpanElement } {
+    const item = document.createElement('div');
+    item.className = 'hud-dock-item';
+    const labelEl = document.createElement('span');
+    labelEl.className = 'hud-dock-label';
+    labelEl.textContent = labelText;
+    item.append(button, labelEl);
+    return { el: item, labelEl };
   }
 
   private makeDrawerRow(labelText: string, control: HTMLElement): HTMLElement {

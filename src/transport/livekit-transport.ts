@@ -1,4 +1,5 @@
 import {
+  AudioPresets,
   ConnectionQuality,
   DisconnectReason,
   LocalVideoTrack,
@@ -15,10 +16,15 @@ import {
   type RemoteVideoTrack,
   type VideoPreset,
 } from 'livekit-client';
-import type { QualityPreset, SimulcastLayerKey } from '../config/presets';
+import {
+  AMBIENT_PROFILES,
+  type QualityPreset,
+  type SimulcastLayerKey,
+} from '../config/presets';
 import { StatsCollector } from '../diagnostics/stats-collector';
 import type {
   DiagnosticsSnapshot,
+  DrawSegment,
   PortalConfig,
   PortalSignal,
   RemotePeerFeed,
@@ -40,6 +46,7 @@ interface TokenApiResponse {
 }
 
 const SIMULCAST_MAP: Record<SimulcastLayerKey, VideoPreset> = {
+  h180: VideoPresets.h180,
   h360: VideoPresets.h360,
   h720: VideoPresets.h720,
   h1080: VideoPresets.h1080,
@@ -229,7 +236,18 @@ export class LiveKitTransport implements PortalTransport {
       }
     }
 
-    const layers = preset.simulcastLayers.map((key) => SIMULCAST_MAP[key]);
+    const gridResolution = this.config?.traffic?.gridResolution ?? '180p';
+    let selectedKeys = preset.simulcastLayers;
+    if (gridResolution === '360p') {
+      selectedKeys = selectedKeys.filter((k) => k !== 'h180');
+    } else if (gridResolution === '720p') {
+      const hi = selectedKeys.filter((k) => k === 'h720' || k === 'h1080');
+      selectedKeys = hi.length > 0 ? hi : selectedKeys.filter((k) => k !== 'h180');
+    }
+    if (selectedKeys.length === 0) {
+      selectedKeys = ['h360'];
+    }
+    const layers = selectedKeys.map((key) => SIMULCAST_MAP[key]);
 
     this.videoPub = await this.room.localParticipant.publishTrack(track, {
       name: 'camera',
@@ -273,6 +291,7 @@ export class LiveKitTransport implements PortalTransport {
         name: 'microphone',
         source: Track.Source.Microphone,
         dtx: true,
+        audioPreset: AudioPresets.speech,
       });
       this.currentAudioTrack = track;
     }
@@ -593,6 +612,52 @@ export class LiveKitTransport implements PortalTransport {
             fromName: parsed.fromName,
             sentAt,
           });
+        } else if (
+          parsed.type === 'greeting' &&
+          typeof parsed.text === 'string' &&
+          parsed.text.trim().length > 0
+        ) {
+          this.events.onSignal?.({
+            type: 'greeting',
+            text: parsed.text.trim().slice(0, 60),
+            fromUnit,
+            fromName: parsed.fromName,
+            sentAt,
+          });
+        } else if (parsed.type === 'draw' && Array.isArray(parsed.segments)) {
+          const validColors = new Set(['#ffffff', '#38bdf8', '#34d399', '#fbbf24']);
+          const segments: DrawSegment[] = [];
+          for (const seg of parsed.segments.slice(0, 40)) {
+            if (
+              seg &&
+              typeof seg.x0 === 'number' &&
+              typeof seg.y0 === 'number' &&
+              typeof seg.x1 === 'number' &&
+              typeof seg.y1 === 'number' &&
+              Number.isFinite(seg.x0) &&
+              Number.isFinite(seg.y0) &&
+              Number.isFinite(seg.x1) &&
+              Number.isFinite(seg.y1) &&
+              validColors.has(seg.color)
+            ) {
+              segments.push({
+                x0: Math.max(0, Math.min(1, seg.x0)),
+                y0: Math.max(0, Math.min(1, seg.y0)),
+                x1: Math.max(0, Math.min(1, seg.x1)),
+                y1: Math.max(0, Math.min(1, seg.y1)),
+                color: seg.color,
+              });
+            }
+          }
+          if (segments.length > 0) {
+            this.events.onSignal?.({
+              type: 'draw',
+              segments,
+              fromUnit,
+              fromName: parsed.fromName,
+              sentAt,
+            });
+          }
         }
       } catch {
         // Ignore malformed data packets
@@ -616,9 +681,12 @@ export class LiveKitTransport implements PortalTransport {
       }
       const primary = params.encodings[params.encodings.length - 1];
       if (ambient) {
-        primary.maxBitrate = 250_000;
-        primary.maxFramerate = 5;
-        primary.scaleResolutionDownBy = 2;
+        const profile =
+          AMBIENT_PROFILES[this.config?.traffic?.ambientProfile ?? 'ultra'] ??
+          AMBIENT_PROFILES.ultra;
+        primary.maxBitrate = profile.maxBitrate;
+        primary.maxFramerate = profile.maxFramerate;
+        primary.scaleResolutionDownBy = profile.scaleResolutionDownBy;
       } else {
         primary.maxBitrate = preset.maxBitrate;
         primary.maxFramerate = preset.frameRate;

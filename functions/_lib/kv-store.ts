@@ -36,6 +36,31 @@ export interface PairingRecord {
   deviceToken?: string;
 }
 
+export type GridResolutionMode = '180p' | '360p' | '720p';
+export type AmbientProfileMode = 'ultra' | 'balanced' | 'smooth';
+
+export interface StoredTrafficSettings {
+  gridResolution: GridResolutionMode;
+  expandedQuality: QualityPresetId;
+  presenceAdaptive: boolean;
+  ambientProfile: AmbientProfileMode;
+  defaultActiveHours: string;
+  dailyNotice?: string;
+  version: number;
+  updatedAt: number;
+}
+
+export const DEFAULT_TRAFFIC_SETTINGS: StoredTrafficSettings = {
+  gridResolution: '180p',
+  expandedQuality: 'balanced',
+  presenceAdaptive: true,
+  ambientProfile: 'ultra',
+  defaultActiveHours: '07:00-18:00',
+  dailyNotice: '',
+  version: 1,
+  updatedAt: 0,
+};
+
 export const DEFAULT_UNITS_CATALOG: StoredUnit[] = [
   {
     id: 'sp-norte',
@@ -73,6 +98,7 @@ export const DEFAULT_UNITS_CATALOG: StoredUnit[] = [
 
 const UNITS_KEY = 'catalog:units';
 const DEVICES_INDEX_KEY = 'devices:index';
+const TRAFFIC_KEY = 'settings:traffic';
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 export async function sha256Hex(value: string): Promise<string> {
@@ -209,6 +235,271 @@ export async function deleteDeviceFromKv(env: PortalEnv, deviceId: string): Prom
   const ids = (await env.PORTAL_KV.get<string[]>(DEVICES_INDEX_KEY, 'json')) ?? [];
   const next = ids.filter((id) => id !== deviceId);
   await env.PORTAL_KV.put(DEVICES_INDEX_KEY, JSON.stringify(next));
+}
+
+function normalizeGridResolution(v: unknown): GridResolutionMode {
+  if (v === '180p' || v === '360p' || v === '720p') {
+    return v;
+  }
+  return DEFAULT_TRAFFIC_SETTINGS.gridResolution;
+}
+
+function normalizeQuality(v: unknown): QualityPresetId {
+  if (v === 'eco' || v === 'balanced' || v === 'hd') {
+    return v;
+  }
+  return DEFAULT_TRAFFIC_SETTINGS.expandedQuality;
+}
+
+function normalizeAmbientProfile(v: unknown): AmbientProfileMode {
+  if (v === 'ultra' || v === 'balanced' || v === 'smooth') {
+    return v;
+  }
+  return DEFAULT_TRAFFIC_SETTINGS.ambientProfile;
+}
+
+function normalizeActiveHours(v: unknown): string {
+  if (typeof v !== 'string') {
+    return '';
+  }
+  const trimmed = v.trim().slice(0, 16);
+  return /^\d{2}:\d{2}-\d{2}:\d{2}$/.test(trimmed) ? trimmed : '';
+}
+
+function normalizeDailyNotice(v: unknown): string {
+  if (typeof v !== 'string') {
+    return '';
+  }
+  return v.trim().replace(/\s+/g, ' ').slice(0, 140);
+}
+
+export async function getTrafficSettingsFromKv(
+  env: PortalEnv,
+): Promise<StoredTrafficSettings> {
+  if (!env.PORTAL_KV) {
+    return { ...DEFAULT_TRAFFIC_SETTINGS };
+  }
+  try {
+    const stored = await env.PORTAL_KV.get<Partial<StoredTrafficSettings>>(TRAFFIC_KEY, 'json');
+    if (stored && typeof stored === 'object') {
+      return {
+        gridResolution: normalizeGridResolution(stored.gridResolution),
+        expandedQuality: normalizeQuality(stored.expandedQuality),
+        presenceAdaptive:
+          typeof stored.presenceAdaptive === 'boolean'
+            ? stored.presenceAdaptive
+            : DEFAULT_TRAFFIC_SETTINGS.presenceAdaptive,
+        ambientProfile: normalizeAmbientProfile(stored.ambientProfile),
+        defaultActiveHours:
+          typeof stored.defaultActiveHours === 'string'
+            ? normalizeActiveHours(stored.defaultActiveHours)
+            : DEFAULT_TRAFFIC_SETTINGS.defaultActiveHours,
+        dailyNotice:
+          typeof stored.dailyNotice === 'string'
+            ? normalizeDailyNotice(stored.dailyNotice)
+            : '',
+        version:
+          typeof stored.version === 'number' && Number.isFinite(stored.version) && stored.version > 0
+            ? stored.version
+            : 1,
+        updatedAt: typeof stored.updatedAt === 'number' ? stored.updatedAt : 0,
+      };
+    }
+  } catch {
+    // Fallback to defaults
+  }
+  return { ...DEFAULT_TRAFFIC_SETTINGS };
+}
+
+export async function saveTrafficSettingsToKv(
+  env: PortalEnv,
+  input: Partial<StoredTrafficSettings>,
+): Promise<StoredTrafficSettings> {
+  if (!env.PORTAL_KV) {
+    throw new Error('PORTAL_KV não configurado.');
+  }
+  const current = await getTrafficSettingsFromKv(env);
+  const next: StoredTrafficSettings = {
+    gridResolution:
+      input.gridResolution !== undefined
+        ? normalizeGridResolution(input.gridResolution)
+        : current.gridResolution,
+    expandedQuality:
+      input.expandedQuality !== undefined
+        ? normalizeQuality(input.expandedQuality)
+        : current.expandedQuality,
+    presenceAdaptive:
+      typeof input.presenceAdaptive === 'boolean'
+        ? input.presenceAdaptive
+        : current.presenceAdaptive,
+    ambientProfile:
+      input.ambientProfile !== undefined
+        ? normalizeAmbientProfile(input.ambientProfile)
+        : current.ambientProfile,
+    defaultActiveHours:
+      input.defaultActiveHours !== undefined
+        ? normalizeActiveHours(input.defaultActiveHours)
+        : current.defaultActiveHours,
+    dailyNotice:
+      input.dailyNotice !== undefined
+        ? normalizeDailyNotice(input.dailyNotice)
+        : current.dailyNotice ?? '',
+    version: current.version + 1,
+    updatedAt: Date.now(),
+  };
+
+  await env.PORTAL_KV.put(TRAFFIC_KEY, JSON.stringify(next));
+  return next;
+}
+
+export interface HourlyTrafficBucket {
+  hour: number;
+  rxBytes: number;
+  txBytes: number;
+  activeSeconds: number;
+  deviceIds: string[];
+}
+
+export interface DailyTrafficMetrics {
+  date: string;
+  updatedAt: number;
+  hours: HourlyTrafficBucket[];
+}
+
+const METRICS_TTL_SECONDS = 60 * 60 * 24 * 14;
+
+export function getSaoPauloDateAndHour(nowMs = Date.now()): { date: string; hour: number } {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(nowMs));
+
+  const map = new Map<string, string>();
+  for (const part of parts) {
+    map.set(part.type, part.value);
+  }
+  const year = map.get('year') ?? '2026';
+  const month = map.get('month') ?? '01';
+  const day = map.get('day') ?? '01';
+  const rawHour = Number(map.get('hour') ?? '0');
+  const hour = Number.isFinite(rawHour) ? (rawHour === 24 ? 0 : Math.max(0, Math.min(23, rawHour))) : 0;
+
+  return {
+    date: `${year}-${month}-${day}`,
+    hour,
+  };
+}
+
+export function createEmptyDailyMetrics(date: string): DailyTrafficMetrics {
+  const hours: HourlyTrafficBucket[] = [];
+  for (let h = 0; h < 24; h += 1) {
+    hours.push({
+      hour: h,
+      rxBytes: 0,
+      txBytes: 0,
+      activeSeconds: 0,
+      deviceIds: [],
+    });
+  }
+  return {
+    date,
+    updatedAt: 0,
+    hours,
+  };
+}
+
+export async function getDailyTrafficMetricsFromKv(
+  env: PortalEnv,
+  requestedDate?: string,
+): Promise<DailyTrafficMetrics> {
+  const fallbackDate = getSaoPauloDateAndHour().date;
+  const targetDate =
+    requestedDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedDate.trim())
+      ? requestedDate.trim()
+      : fallbackDate;
+
+  const base = createEmptyDailyMetrics(targetDate);
+  if (!env.PORTAL_KV) {
+    return base;
+  }
+
+  try {
+    const stored = await env.PORTAL_KV.get<Partial<DailyTrafficMetrics>>(
+      `metrics:hourly:${targetDate}`,
+      'json',
+    );
+    if (stored && Array.isArray(stored.hours)) {
+      for (const item of stored.hours) {
+        if (
+          item &&
+          typeof item.hour === 'number' &&
+          item.hour >= 0 &&
+          item.hour <= 23
+        ) {
+          const idx = Math.floor(item.hour);
+          base.hours[idx] = {
+            hour: idx,
+            rxBytes: typeof item.rxBytes === 'number' && item.rxBytes > 0 ? item.rxBytes : 0,
+            txBytes: typeof item.txBytes === 'number' && item.txBytes > 0 ? item.txBytes : 0,
+            activeSeconds:
+              typeof item.activeSeconds === 'number' && item.activeSeconds > 0
+                ? item.activeSeconds
+                : 0,
+            deviceIds: Array.isArray(item.deviceIds)
+              ? item.deviceIds.filter((id): id is string => typeof id === 'string').slice(0, 100)
+              : [],
+          };
+        }
+      }
+      base.updatedAt = typeof stored.updatedAt === 'number' ? stored.updatedAt : 0;
+    }
+  } catch {
+    // Fallback to empty day
+  }
+
+  return base;
+}
+
+export async function recordDeviceTrafficTelemetry(
+  env: PortalEnv,
+  deviceId: string,
+  rxBytes: number,
+  txBytes: number,
+  activeSeconds: number,
+): Promise<void> {
+  if (!env.PORTAL_KV || !deviceId) {
+    return;
+  }
+  const safeRx = Math.max(0, Math.min(5_000_000_000, Math.round(rxBytes || 0)));
+  const safeTx = Math.max(0, Math.min(5_000_000_000, Math.round(txBytes || 0)));
+  const safeSec = Math.max(0, Math.min(3600, Math.round(activeSeconds || 0)));
+
+  if (safeRx === 0 && safeTx === 0 && safeSec === 0) {
+    return;
+  }
+
+  const { date, hour } = getSaoPauloDateAndHour();
+  const daily = await getDailyTrafficMetricsFromKv(env, date);
+  const bucket = daily.hours[hour];
+  if (!bucket) {
+    return;
+  }
+
+  bucket.rxBytes += safeRx;
+  bucket.txBytes += safeTx;
+  bucket.activeSeconds += safeSec;
+  if (!bucket.deviceIds.includes(deviceId) && bucket.deviceIds.length < 100) {
+    bucket.deviceIds.push(deviceId);
+  }
+  daily.updatedAt = Date.now();
+
+  await env.PORTAL_KV.put(`metrics:hourly:${date}`, JSON.stringify(daily), {
+    expirationTtl: METRICS_TTL_SECONDS,
+  });
 }
 
 export function verifyAdminRequest(request: Request, env: PortalEnv): boolean {

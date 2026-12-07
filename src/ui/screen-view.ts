@@ -4,7 +4,7 @@ import {
   saveDeviceCredentials,
   type DeviceCredentials,
 } from '../config/device-storage';
-import type { PortalConfig, QualityPresetId } from '../types/portal';
+import type { PortalConfig, QualityPresetId, TrafficSettings } from '../types/portal';
 import { ICONS } from './icons';
 import { PortalView } from './portal-view';
 
@@ -22,6 +22,7 @@ interface RemoteDeviceConfig {
   activeHours?: string;
   pushToTalk?: boolean;
   configVersion: number;
+  traffic?: TrafficSettings;
 }
 
 export class ScreenView {
@@ -32,8 +33,15 @@ export class ScreenView {
   private syncTimer: number | null = null;
   private holdTimer: number | null = null;
   private currentConfigVersion = 0;
+  private currentTrafficVersion = 0;
   private currentDeviceId = '';
   private destroyed = false;
+  private accumRxBytes = 0;
+  private accumTxBytes = 0;
+  private accumActiveSec = 0;
+  private lastSampleAt = 0;
+  private lastTelemetryFlushAt = 0;
+  private initialFlushDone = false;
 
   constructor(host: HTMLElement) {
     this.host = host;
@@ -100,6 +108,10 @@ export class ScreenView {
     const card = document.createElement('section');
     card.className = 'pairing-card';
 
+    const logo = document.createElement('div');
+    logo.className = 'portal-modal-logo';
+    logo.innerHTML = ICONS.saeaMark;
+
     const badge = document.createElement('div');
     badge.className = 'launcher-brand';
     badge.textContent = 'Portal Escolar SAEA · Pareamento de Tela';
@@ -137,7 +149,7 @@ export class ScreenView {
     adminLink.textContent = 'Abrir Painel Admin';
 
     actions.append(refreshBtn, adminLink);
-    card.append(badge, title, subtitle, codeBox, statusLine, actions);
+    card.append(logo, badge, title, subtitle, codeBox, statusLine, actions);
     page.appendChild(card);
     this.host.appendChild(page);
 
@@ -258,6 +270,7 @@ export class ScreenView {
     this.portalView = null;
 
     this.currentConfigVersion = remote.configVersion;
+    this.currentTrafficVersion = remote.traffic?.version ?? 0;
     this.currentDeviceId = creds.deviceId;
     this.host.innerHTML = '';
 
@@ -296,11 +309,11 @@ export class ScreenView {
       channel: remote.channel || 'rede-saea',
       mode: 'grid',
       rotateSeconds: 0,
-      quality: remote.quality,
+      quality: remote.traffic?.expandedQuality ?? remote.quality,
       transport: 'auto',
-      activeHours: remote.activeHours,
+      activeHours: remote.activeHours || remote.traffic?.defaultActiveHours || undefined,
       pushToTalk: Boolean(remote.pushToTalk),
-      presenceAdaptive: true,
+      presenceAdaptive: remote.traffic?.presenceAdaptive ?? true,
       autoMuteSeconds: 0,
       fitMode: 'cover',
       mirrorSelf: false,
@@ -308,16 +321,23 @@ export class ScreenView {
       demoCamera: false,
       deviceId: creds.deviceId,
       deviceToken: creds.deviceToken,
+      traffic: remote.traffic,
     };
 
     this.portalView = new PortalView(this.portalMountEl, portalConfig);
     await this.portalView.mount();
 
-    // Sincronização remota a cada 20s (heartbeat + aplica alterações do /admin + detecta revogação)
+    this.lastSampleAt = Date.now();
+    this.lastTelemetryFlushAt = Date.now();
+
+    // Sincronização remota a cada 45s (economiza KV/Functions + telemetria de tráfego + revogação)
     this.syncTimer = window.setInterval(async () => {
       if (this.destroyed) {
         return;
       }
+
+      await this.collectAndMaybeFlushTelemetry(creds);
+
       const next = await this.fetchDeviceConfig(creds);
       if (this.destroyed) {
         return;
@@ -327,10 +347,66 @@ export class ScreenView {
         await this.startPairingFlow('Acesso desta tela foi revogado pelo administrador.');
         return;
       }
-      if (next && next.configVersion !== this.currentConfigVersion) {
+      const nextTrafficVersion = next?.traffic?.version ?? 0;
+      if (
+        next &&
+        (next.configVersion !== this.currentConfigVersion ||
+          nextTrafficVersion !== this.currentTrafficVersion)
+      ) {
         await this.launchManagedPortal(creds, next);
       }
-    }, 20_000);
+    }, 45_000);
+  }
+
+  private async collectAndMaybeFlushTelemetry(creds: DeviceCredentials): Promise<void> {
+    if (!this.portalView) {
+      return;
+    }
+    const now = Date.now();
+    const elapsedSec = Math.min(120, Math.max(1, (now - this.lastSampleAt) / 1000));
+    this.lastSampleAt = now;
+
+    const rates = await this.portalView.sampleTrafficRates();
+    this.accumRxBytes += Math.round(((rates.inboundKbps * 1000) / 8) * elapsedSec);
+    this.accumTxBytes += Math.round(((rates.outboundKbps * 1000) / 8) * elapsedSec);
+    this.accumActiveSec += Math.round(elapsedSec);
+
+    const dueInitial = !this.initialFlushDone && this.accumActiveSec >= 40;
+    const duePeriodic =
+      now - this.lastTelemetryFlushAt >= 900_000 && this.accumActiveSec >= 60;
+
+    if (!dueInitial && !duePeriodic) {
+      return;
+    }
+
+    const rxToSend = this.accumRxBytes;
+    const txToSend = this.accumTxBytes;
+    const secToSend = this.accumActiveSec;
+
+    try {
+      const resp = await fetch('/api/device/telemetry', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Id': creds.deviceId,
+          'X-Device-Token': creds.deviceToken,
+        },
+        body: JSON.stringify({
+          rxBytes: rxToSend,
+          txBytes: txToSend,
+          activeSeconds: secToSend,
+        }),
+      });
+      if (resp.ok) {
+        this.accumRxBytes = 0;
+        this.accumTxBytes = 0;
+        this.accumActiveSec = 0;
+        this.lastTelemetryFlushAt = now;
+        this.initialFlushDone = true;
+      }
+    } catch {
+      // Mantém acumuladores para enviar no próximo ciclo sem perder dados
+    }
   }
 
   private openTechAdminModal(): void {
