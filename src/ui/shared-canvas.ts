@@ -35,7 +35,7 @@ export class SharedCanvasOverlay {
   private destroyed = false;
 
   private readonly onResize = () => {
-    if (this.syncCanvasSize()) {
+    if ((this.active || this.strokes.length > 0) && this.syncCanvasSize()) {
       this.redrawNow();
     }
   };
@@ -90,11 +90,12 @@ export class SharedCanvasOverlay {
     this.toolbar.append(clearBtn, doneBtn);
     this.host.append(this.canvas, this.toolbar);
 
-    this.syncCanvasSize();
+    this.canvas.width = 0;
+    this.canvas.height = 0;
     window.addEventListener('resize', this.onResize);
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.syncCanvasSize()) {
+        if ((this.active || this.strokes.length > 0) && this.syncCanvasSize()) {
           this.redrawNow();
         }
       });
@@ -122,6 +123,9 @@ export class SharedCanvasOverlay {
       this.activePointerId = null;
       this.lastPoint = null;
       this.flushOutbox();
+      if (this.strokes.length === 0) {
+        releaseCanvasMemory(this.canvas);
+      }
     } else {
       this.syncCanvasSize();
     }
@@ -137,6 +141,9 @@ export class SharedCanvasOverlay {
     this.strokes = [];
     this.pendingOutbox = [];
     this.redrawNow();
+    if (!this.active) {
+      releaseCanvasMemory(this.canvas);
+    }
   }
 
   addRemoteSegments(segments: DrawSegment[]): void {
@@ -306,11 +313,18 @@ export class SharedCanvasOverlay {
   }
 
   private redrawNow(): boolean {
+    if (!this.active && this.strokes.length === 0) {
+      releaseCanvasMemory(this.canvas);
+      return false;
+    }
     const ctx = this.ctx;
     if (!ctx || !this.syncCanvasSize()) {
       return false;
     }
     this.strokes = renderTimedStrokes(ctx, this.canvas.width, this.canvas.height, this.strokes, 0.0032, 3, 9);
+    if (this.strokes.length === 0 && !this.active) {
+      releaseCanvasMemory(this.canvas);
+    }
     return this.strokes.length > 0;
   }
 }
@@ -328,13 +342,14 @@ export class TileDrawOverlay {
     this.host = host;
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'portal-tile-draw-canvas';
+    this.canvas.width = 0;
+    this.canvas.height = 0;
     this.ctx = this.canvas.getContext('2d');
     this.host.appendChild(this.canvas);
 
-    syncCanvasElementSize(this.canvas, this.host);
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (syncCanvasElementSize(this.canvas, this.host)) {
+        if (this.strokes.length > 0 && syncCanvasElementSize(this.canvas, this.host)) {
           this.redrawNow();
         }
       });
@@ -384,12 +399,26 @@ export class TileDrawOverlay {
   }
 
   private redrawNow(): boolean {
+    if (this.strokes.length === 0) {
+      releaseCanvasMemory(this.canvas);
+      return false;
+    }
     const ctx = this.ctx;
     if (!ctx || !syncCanvasElementSize(this.canvas, this.host)) {
       return false;
     }
     this.strokes = renderTimedStrokes(ctx, this.canvas.width, this.canvas.height, this.strokes, 0.0055, 2.5, 6);
+    if (this.strokes.length === 0) {
+      releaseCanvasMemory(this.canvas);
+    }
     return this.strokes.length > 0;
+  }
+}
+
+function releaseCanvasMemory(canvas: HTMLCanvasElement): void {
+  if (canvas.width !== 0 || canvas.height !== 0) {
+    canvas.width = 0;
+    canvas.height = 0;
   }
 }
 

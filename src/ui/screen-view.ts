@@ -87,6 +87,7 @@ export class ScreenView {
       this.pollTimer = null;
     }
     if (this.syncTimer !== null) {
+      window.clearTimeout(this.syncTimer);
       window.clearInterval(this.syncTimer);
       this.syncTimer = null;
     }
@@ -330,47 +331,76 @@ export class ScreenView {
 
     this.lastSampleAt = Date.now();
     this.lastTelemetryFlushAt = Date.now();
+    this.scheduleNextSync(creds);
+  }
 
-    // Sincronização remota a cada 45s (economiza KV/Functions + telemetria de tráfego + revogação)
-    this.syncTimer = window.setInterval(async () => {
-      if (this.destroyed) {
-        return;
-      }
+  private scheduleNextSync(creds: DeviceCredentials): void {
+    if (this.destroyed) {
+      return;
+    }
+    if (this.syncTimer !== null) {
+      window.clearTimeout(this.syncTimer);
+      window.clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
 
+    const sleeping = this.portalView?.isInSleepMode() ?? false;
+    const delayMs = sleeping
+      ? 240_000 + Math.round((Math.random() - 0.5) * 30_000)
+      : 60_000 + Math.round((Math.random() - 0.5) * 16_000);
+
+    this.syncTimer = window.setTimeout(() => {
+      void this.runSyncCycle(creds);
+    }, delayMs);
+  }
+
+  private async runSyncCycle(creds: DeviceCredentials): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+
+    if (this.portalView?.isInSleepMode()) {
+      this.lastSampleAt = Date.now();
+    } else {
       await this.collectAndMaybeFlushTelemetry(creds);
+    }
 
-      const next = await this.fetchDeviceConfig(creds);
-      if (this.destroyed) {
-        return;
-      }
-      if (next === 'unauthorized') {
-        clearDeviceCredentials();
-        await this.startPairingFlow('Acesso desta tela foi revogado pelo administrador.');
-        return;
-      }
-      const nextTrafficVersion = next?.traffic?.version ?? 0;
-      if (next && next.configVersion !== this.currentConfigVersion) {
+    const next = await this.fetchDeviceConfig(creds);
+    if (this.destroyed) {
+      return;
+    }
+    if (next === 'unauthorized') {
+      clearDeviceCredentials();
+      await this.startPairingFlow('Acesso desta tela foi revogado pelo administrador.');
+      return;
+    }
+    const nextTrafficVersion = next?.traffic?.version ?? 0;
+    if (next && next.configVersion !== this.currentConfigVersion) {
+      await this.launchManagedPortal(creds, next);
+      return;
+    }
+    if (next && nextTrafficVersion !== this.currentTrafficVersion) {
+      const prevT = this.currentTraffic;
+      const nextT = next.traffic;
+      const onlyNoticeChanged =
+        Boolean(prevT && nextT) &&
+        prevT!.gridResolution === nextT!.gridResolution &&
+        prevT!.expandedQuality === nextT!.expandedQuality &&
+        prevT!.presenceAdaptive === nextT!.presenceAdaptive &&
+        prevT!.ambientProfile === nextT!.ambientProfile &&
+        (prevT!.defaultActiveHours ?? '') === (nextT!.defaultActiveHours ?? '');
+
+      if (onlyNoticeChanged) {
+        this.currentTrafficVersion = nextTrafficVersion;
+        this.currentTraffic = nextT;
+        this.portalView?.updateDailyNotice(nextT?.dailyNotice ?? '');
+      } else {
         await this.launchManagedPortal(creds, next);
-      } else if (next && nextTrafficVersion !== this.currentTrafficVersion) {
-        const prevT = this.currentTraffic;
-        const nextT = next.traffic;
-        const onlyNoticeChanged =
-          Boolean(prevT && nextT) &&
-          prevT!.gridResolution === nextT!.gridResolution &&
-          prevT!.expandedQuality === nextT!.expandedQuality &&
-          prevT!.presenceAdaptive === nextT!.presenceAdaptive &&
-          prevT!.ambientProfile === nextT!.ambientProfile &&
-          (prevT!.defaultActiveHours ?? '') === (nextT!.defaultActiveHours ?? '');
-
-        if (onlyNoticeChanged) {
-          this.currentTrafficVersion = nextTrafficVersion;
-          this.currentTraffic = nextT;
-          this.portalView?.updateDailyNotice(nextT?.dailyNotice ?? '');
-        } else {
-          await this.launchManagedPortal(creds, next);
-        }
+        return;
       }
-    }, 45_000);
+    }
+
+    this.scheduleNextSync(creds);
   }
 
   private async collectAndMaybeFlushTelemetry(creds: DeviceCredentials): Promise<void> {
@@ -378,12 +408,12 @@ export class ScreenView {
       return;
     }
     const now = Date.now();
-    const elapsedSec = Math.min(120, Math.max(1, (now - this.lastSampleAt) / 1000));
+    const elapsedSec = Math.min(180, Math.max(1, (now - this.lastSampleAt) / 1000));
     this.lastSampleAt = now;
 
-    const rates = await this.portalView.sampleTrafficRates();
-    this.accumRxBytes += Math.round(((rates.inboundKbps * 1000) / 8) * elapsedSec);
-    this.accumTxBytes += Math.round(((rates.outboundKbps * 1000) / 8) * elapsedSec);
+    const delta = await this.portalView.sampleTrafficBytesDelta(elapsedSec);
+    this.accumRxBytes += delta.rxBytes;
+    this.accumTxBytes += delta.txBytes;
     this.accumActiveSec += Math.round(elapsedSec);
 
     const dueInitial = !this.initialFlushDone && this.accumActiveSec >= 40;

@@ -30,11 +30,11 @@ export const QUALITY_PRESETS: Record<QualityPresetId, QualityPreset> = {
   },
   balanced: {
     id: 'balanced',
-    label: 'Equilibrado (720p · 30 fps)',
+    label: 'Equilibrado (720p · 24 fps)',
     description: 'Recomendado para telas Horion A e mini PCs Windows',
     width: 1280,
     height: 720,
-    frameRate: 30,
+    frameRate: 24,
     maxBitrate: 1_500_000,
     simulcastLayers: ['h180', 'h360', 'h720'],
   },

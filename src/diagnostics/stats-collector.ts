@@ -48,6 +48,7 @@ export class StatsCollector {
     let totalLost = 0;
     let totalReceived = 0;
     let codec = '';
+    const seenKeys = new Set<string>();
 
     for (const report of reports) {
       const codecs = new Map<string, string>();
@@ -74,7 +75,9 @@ export class StatsCollector {
           }
 
           if (typeof entry.bytesReceived === 'number' && typeof entry.timestamp === 'number') {
-            inboundKbps += this.computeKbps(`in:${entry.id}`, entry.bytesReceived, entry.timestamp);
+            const key = `in:${entry.id}`;
+            seenKeys.add(key);
+            inboundKbps += this.computeKbps(key, entry.bytesReceived, entry.timestamp);
           }
 
           if (typeof entry.packetsLost === 'number') {
@@ -99,7 +102,9 @@ export class StatsCollector {
           }
 
           if (typeof entry.bytesSent === 'number' && typeof entry.timestamp === 'number') {
-            outboundKbps += this.computeKbps(`out:${entry.id}`, entry.bytesSent, entry.timestamp);
+            const key = `out:${entry.id}`;
+            seenKeys.add(key);
+            outboundKbps += this.computeKbps(key, entry.bytesSent, entry.timestamp);
           }
 
           if (!codec && entry.codecId && codecs.has(entry.codecId)) {
@@ -123,6 +128,12 @@ export class StatsCollector {
         ) {
           rttMs = Math.round(entry.roundTripTime * 1000);
         }
+      }
+    }
+
+    for (const cachedKey of this.prevSamples.keys()) {
+      if (!seenKeys.has(cachedKey)) {
+        this.prevSamples.delete(cachedKey);
       }
     }
 

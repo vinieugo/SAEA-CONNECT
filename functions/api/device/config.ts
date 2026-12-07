@@ -35,7 +35,7 @@ export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
   const now = Date.now();
   if (now - device.lastSeenAt > 1_200_000) {
     device.lastSeenAt = now;
-    await saveDeviceToKv(env, device);
+    await saveDeviceToKv(env, device, { skipIndexUpdate: true });
   }
 
   const [units, traffic] = await Promise.all([

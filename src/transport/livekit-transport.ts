@@ -70,6 +70,7 @@ export class LiveKitTransport implements PortalTransport {
   private readonly activeSpeakerIds = new Set<string>();
   private readonly peerStreamCache = new Map<string, { sig: string; stream: MediaStream | null }>();
   private readonly peerVideoState = new Map<string, string>();
+  private readonly trafficByteCounters = new Map<string, number>();
   private readonly textDecoder = new TextDecoder();
   private readonly textEncoder = new TextEncoder();
 
@@ -176,6 +177,7 @@ export class LiveKitTransport implements PortalTransport {
     this.activeSpeakerIds.clear();
     this.peerStreamCache.clear();
     this.peerVideoState.clear();
+    this.trafficByteCounters.clear();
     this.privacyPaused = false;
     this.ambientMode = false;
 
@@ -522,6 +524,85 @@ export class LiveKitTransport implements PortalTransport {
     }
 
     return this.statsCollector.collectFromReports(reports);
+  }
+
+  async collectTrafficBytesDelta(): Promise<{ rxBytes: number; txBytes: number }> {
+    if (!this.room) {
+      return { rxBytes: 0, txBytes: 0 };
+    }
+
+    const reports: RTCStatsReport[] = [];
+
+    for (const pub of this.room.localParticipant.trackPublications.values()) {
+      if (pub.track) {
+        try {
+          const localReport = await pub.track.getRTCStatsReport();
+          if (localReport) {
+            reports.push(localReport);
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    for (const participant of this.room.remoteParticipants.values()) {
+      for (const pub of participant.trackPublications.values()) {
+        if (pub.track) {
+          try {
+            const remoteReport = await pub.track.getRTCStatsReport();
+            if (remoteReport) {
+              reports.push(remoteReport);
+            }
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    }
+
+    let rxBytes = 0;
+    let txBytes = 0;
+    const seenKeys = new Set<string>();
+
+    for (const report of reports) {
+      report.forEach((raw) => {
+        const entry = raw as unknown as {
+          id?: string;
+          type?: string;
+          bytesReceived?: number;
+          bytesSent?: number;
+        };
+        if (!entry || !entry.id) {
+          return;
+        }
+        if (entry.type === 'inbound-rtp' && typeof entry.bytesReceived === 'number') {
+          const key = `in:${entry.id}`;
+          seenKeys.add(key);
+          const prev = this.trafficByteCounters.get(key);
+          this.trafficByteCounters.set(key, entry.bytesReceived);
+          if (prev !== undefined) {
+            rxBytes += entry.bytesReceived >= prev ? entry.bytesReceived - prev : entry.bytesReceived;
+          }
+        } else if (entry.type === 'outbound-rtp' && typeof entry.bytesSent === 'number') {
+          const key = `out:${entry.id}`;
+          seenKeys.add(key);
+          const prev = this.trafficByteCounters.get(key);
+          this.trafficByteCounters.set(key, entry.bytesSent);
+          if (prev !== undefined) {
+            txBytes += entry.bytesSent >= prev ? entry.bytesSent - prev : entry.bytesSent;
+          }
+        }
+      });
+    }
+
+    for (const key of this.trafficByteCounters.keys()) {
+      if (!seenKeys.has(key)) {
+        this.trafficByteCounters.delete(key);
+      }
+    }
+
+    return { rxBytes, txBytes };
   }
 
   getPeers(): RemotePeerFeed[] {

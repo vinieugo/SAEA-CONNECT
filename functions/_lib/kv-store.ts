@@ -215,11 +215,18 @@ export async function listDevicesFromKv(env: PortalEnv): Promise<StoredDevice[]>
   return results.filter((d): d is StoredDevice => Boolean(d));
 }
 
-export async function saveDeviceToKv(env: PortalEnv, device: StoredDevice): Promise<void> {
+export async function saveDeviceToKv(
+  env: PortalEnv,
+  device: StoredDevice,
+  options?: { skipIndexUpdate?: boolean },
+): Promise<void> {
   if (!env.PORTAL_KV) {
     throw new Error('PORTAL_KV não configurado.');
   }
   await env.PORTAL_KV.put(`device:${device.deviceId}`, JSON.stringify(device));
+  if (options?.skipIndexUpdate) {
+    return;
+  }
   const ids = (await env.PORTAL_KV.get<string[]>(DEVICES_INDEX_KEY, 'json')) ?? [];
   if (!ids.includes(device.deviceId)) {
     ids.push(device.deviceId);

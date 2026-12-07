@@ -35,6 +35,7 @@ export interface PortalTransport {
   ): Promise<void>;
   setAudioTrack(track: MediaStreamTrack | null): Promise<void>;
   collectStats(): Promise<Partial<DiagnosticsSnapshot>>;
+  collectTrafficBytesDelta?(): Promise<{ rxBytes: number; txBytes: number }>;
   getPeers(): RemotePeerFeed[];
   attachPeerMedia?(
     peerId: string,

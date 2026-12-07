@@ -115,10 +115,12 @@ export class PortalView {
   private expandedPeerId: string | null = null;
   private expandedAutoReturnTimer: number | null = null;
   private pipVisible = false;
+  private currentPipTrack: MediaStreamTrack | null = null;
   private cinemaMode = false;
   private reconnectCount = 0;
   private reconnectingSince: number | null = null;
   private isSleeping = false;
+  private sleptAt: number | null = null;
   private isPrivacyPaused = false;
   private localPresent = true;
   private readonly remotePresence = new Map<
@@ -129,6 +131,7 @@ export class PortalView {
   private lastReactionSentAt = 0;
   private directoryUnits: SchoolUnit[] = [];
   private activeTimezone: string | undefined;
+  private lastClockMinuteKey = '';
   private pttReleaseTimer: number | null = null;
 
   private spotlightIndex = 0;
@@ -404,6 +407,7 @@ export class PortalView {
     this.presenceDetector = null;
     void this.wakeLock.destroy();
     void this.transport?.disconnect();
+    this.updatePipPreview(null);
     this.localMedia?.destroy();
     this.sharedCanvas?.destroy();
     this.sharedCanvas = null;
@@ -1753,7 +1757,7 @@ export class PortalView {
 
     const unitMeta = this.directoryUnits.find((u) => u.id.toLowerCase() === targetSlug);
     this.activeTimezone = unitMeta?.timezone;
-    this.updateClockDisplay();
+    this.updateClockDisplay(true);
 
     const weather = await fetchUnitWeather(unitMeta);
     if (this.destroyed) {
@@ -1769,9 +1773,15 @@ export class PortalView {
     }
   }
 
-  private updatePipPreview(track: MediaStreamTrack): void {
-    this.pipVideoEl.srcObject = new MediaStream([track]);
-    void this.pipVideoEl.play().catch(() => {});
+  private updatePipPreview(track: MediaStreamTrack | null): void {
+    this.currentPipTrack = track;
+    if (this.pipVisible && track) {
+      this.pipVideoEl.srcObject = new MediaStream([track]);
+      void this.pipVideoEl.play().catch(() => {});
+      return;
+    }
+    this.pipVideoEl.pause();
+    this.pipVideoEl.srcObject = null;
   }
 
   private async toggleAudio(): Promise<void> {
@@ -1857,6 +1867,7 @@ export class PortalView {
     this.pipVisible = !this.pipVisible;
     this.pipEl.classList.toggle('is-visible', this.pipVisible);
     this.hud.setPipState(this.pipVisible);
+    this.updatePipPreview(this.currentPipTrack);
   }
 
   private toggleCinema(): void {
@@ -2044,6 +2055,7 @@ export class PortalView {
       return;
     }
     this.isSleeping = true;
+    this.sleptAt = Date.now();
     this.clearReconnectTimers();
     this.disablePortalAudio();
     this.reconnectingSince = null;
@@ -2068,6 +2080,7 @@ export class PortalView {
     this.gridEl.dataset.count = '0';
     this.gridEl.classList.remove('is-reconnecting');
     this.presenceDetector?.setPaused(true);
+    this.updatePipPreview(null);
     this.localMedia?.suspendForSleep();
 
     this.standbyEl.classList.add('is-sleeping');
@@ -2083,6 +2096,11 @@ export class PortalView {
     if (!this.isSleeping || this.destroyed) {
       return;
     }
+    if (this.sleptAt !== null && Date.now() - this.sleptAt >= 30 * 60_000 && navigator.onLine) {
+      window.location.reload();
+      return;
+    }
+    this.sleptAt = null;
     this.isSleeping = false;
     this.standbyEl.classList.remove('is-sleeping');
     this.updateStandbyCopy();
@@ -2247,16 +2265,23 @@ export class PortalView {
     this.diagnostics.update(snapshot);
   }
 
-  private updateClockDisplay(): void {
+  private updateClockDisplay(force = false): void {
+    const now = new Date();
+    const minuteKey = `${Math.floor(now.getTime() / 60_000)}:${this.activeTimezone ?? 'local'}`;
+    if (!force && minuteKey === this.lastClockMinuteKey) {
+      return;
+    }
+    this.lastClockMinuteKey = minuteKey;
+
     let nowText: string;
     try {
-      nowText = new Date().toLocaleTimeString('pt-BR', {
+      nowText = now.toLocaleTimeString('pt-BR', {
         hour: '2-digit',
         minute: '2-digit',
         ...(this.activeTimezone ? { timeZone: this.activeTimezone } : {}),
       });
     } catch {
-      nowText = new Date().toLocaleTimeString('pt-BR', {
+      nowText = now.toLocaleTimeString('pt-BR', {
         hour: '2-digit',
         minute: '2-digit',
       });
@@ -2268,20 +2293,52 @@ export class PortalView {
     }
     if (this.slotDateEl) {
       try {
-        this.slotDateEl.textContent = new Date().toLocaleDateString('pt-BR', {
+        this.slotDateEl.textContent = now.toLocaleDateString('pt-BR', {
           weekday: 'long',
           day: 'numeric',
           month: 'long',
           ...(this.activeTimezone ? { timeZone: this.activeTimezone } : {}),
         });
       } catch {
-        this.slotDateEl.textContent = new Date().toLocaleDateString('pt-BR', {
+        this.slotDateEl.textContent = now.toLocaleDateString('pt-BR', {
           weekday: 'long',
           day: 'numeric',
           month: 'long',
         });
       }
     }
+  }
+
+  isInSleepMode(): boolean {
+    return this.isSleeping;
+  }
+
+  async sampleTrafficBytesDelta(elapsedSec: number): Promise<{
+    rxBytes: number;
+    txBytes: number;
+    peerCount: number;
+  }> {
+    if (!this.transport || this.status !== 'connected') {
+      return { rxBytes: 0, txBytes: 0, peerCount: this.peers.length };
+    }
+    if (this.transport.collectTrafficBytesDelta) {
+      try {
+        const delta = await this.transport.collectTrafficBytesDelta();
+        return {
+          rxBytes: Math.max(0, Math.round(delta.rxBytes)),
+          txBytes: Math.max(0, Math.round(delta.txBytes)),
+          peerCount: this.peers.length,
+        };
+      } catch {
+        return { rxBytes: 0, txBytes: 0, peerCount: this.peers.length };
+      }
+    }
+    const rates = await this.sampleTrafficRates();
+    return {
+      rxBytes: Math.round(((rates.inboundKbps * 1000) / 8) * elapsedSec),
+      txBytes: Math.round(((rates.outboundKbps * 1000) / 8) * elapsedSec),
+      peerCount: rates.peerCount,
+    };
   }
 
   async sampleTrafficRates(): Promise<{
