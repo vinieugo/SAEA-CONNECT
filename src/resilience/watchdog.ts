@@ -6,13 +6,24 @@ export interface WatchdogCallbacks {
   onStallDetected: () => void;
 }
 
+export interface PeerPlaybackSample {
+  id: string;
+  hasRemoteVideo: boolean;
+  isPlaying: boolean;
+  totalVideoFrames: number;
+}
+
+interface PeerPlaybackState {
+  lastFrames: number;
+  lastProgressAt: number;
+  observedFrames: boolean;
+}
+
 export class PortalWatchdog {
   private readonly callbacks: WatchdogCallbacks;
-  private lastDecodedFrames = -1;
-  private lastProgressAt = Date.now();
+  private readonly peerStates = new Map<string, PeerPlaybackState>();
   private stallTriggered = false;
   private consecutiveStalls = 0;
-  private observedPlaybackFrames = false;
 
   private readonly handleOnline = () => {
     this.resetStall();
@@ -34,47 +45,78 @@ export class PortalWatchdog {
   }
 
   resetStall(resetCooldown = true): void {
-    this.lastDecodedFrames = -1;
-    this.lastProgressAt = Date.now();
+    this.peerStates.clear();
     this.stallTriggered = false;
     if (resetCooldown) {
       this.consecutiveStalls = 0;
-      this.observedPlaybackFrames = false;
     }
   }
 
   reportPlaybackSample(params: {
     status: ConnectionStatus;
-    hasRemoteVideo: boolean;
-    isPlaying: boolean;
-    totalVideoFrames: number;
+    peers: PeerPlaybackSample[];
   }): void {
-    const { status, hasRemoteVideo, isPlaying, totalVideoFrames } = params;
+    const { status, peers } = params;
 
-    if (status !== 'connected' || !hasRemoteVideo || !isPlaying || !navigator.onLine) {
+    if (status !== 'connected' || !navigator.onLine) {
       this.resetStall(false);
       return;
     }
 
-    const now = Date.now();
-    if (totalVideoFrames === 0 && !this.observedPlaybackFrames) {
-      this.lastProgressAt = now;
+    const activePeers = peers.filter((p) => p.hasRemoteVideo);
+    if (activePeers.length === 0) {
+      this.resetStall(false);
       return;
     }
 
-    if (totalVideoFrames > this.lastDecodedFrames) {
-      if (totalVideoFrames > 0) {
-        this.observedPlaybackFrames = true;
+    const activeIds = new Set(activePeers.map((p) => p.id));
+    for (const key of this.peerStates.keys()) {
+      if (!activeIds.has(key)) {
+        this.peerStates.delete(key);
       }
-      this.lastDecodedFrames = totalVideoFrames;
-      this.lastProgressAt = now;
+    }
+
+    const now = Date.now();
+    let anyStalled = false;
+    let allProgressed = true;
+
+    for (const peer of activePeers) {
+      let state = this.peerStates.get(peer.id);
+      if (!state) {
+        state = {
+          lastFrames: peer.totalVideoFrames,
+          lastProgressAt: now,
+          observedFrames: peer.totalVideoFrames > 0,
+        };
+        this.peerStates.set(peer.id, state);
+        allProgressed = false;
+        continue;
+      }
+
+      if (peer.isPlaying && peer.totalVideoFrames > state.lastFrames) {
+        if (peer.totalVideoFrames > 0) {
+          state.observedFrames = true;
+        }
+        state.lastFrames = peer.totalVideoFrames;
+        state.lastProgressAt = now;
+        continue;
+      }
+
+      allProgressed = false;
+      const baseMs = state.observedFrames ? 45_000 : 35_000;
+      const thresholdMs = Math.min(120_000, baseMs + this.consecutiveStalls * 25_000);
+      if (now - state.lastProgressAt > thresholdMs) {
+        anyStalled = true;
+      }
+    }
+
+    if (allProgressed) {
       this.stallTriggered = false;
       this.consecutiveStalls = 0;
       return;
     }
 
-    const thresholdMs = Math.min(120_000, 45_000 + this.consecutiveStalls * 25_000);
-    if (!this.stallTriggered && now - this.lastProgressAt > thresholdMs) {
+    if (anyStalled && !this.stallTriggered) {
       this.stallTriggered = true;
       this.consecutiveStalls += 1;
       this.callbacks.onStallDetected();

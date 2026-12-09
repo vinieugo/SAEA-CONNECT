@@ -1,6 +1,8 @@
+import { authenticateAdminRequest } from '../_lib/admin-auth';
 import { type PortalEnv } from '../_lib/env';
-import { jsonResponse } from '../_lib/http';
-import { listUnitsFromKv } from '../_lib/kv-store';
+import { jsonResponse, verifyAccessKey } from '../_lib/http';
+import { listUnitsFromKv, verifyDeviceCredentials } from '../_lib/kv-store';
+import { checkRateLimit, getClientIp } from '../_lib/rate-limit';
 
 interface ChannelCatalogPayload {
   units: Array<{
@@ -79,15 +81,39 @@ const DEFAULT_CATALOG: ChannelCatalogPayload = {
   ],
 };
 
-/**
- * Ponto modular de integração futura:
- * Para escalar para agendamento automático de canais entre turmas/unidades,
- * substitua ou complemente a leitura abaixo usando Cloudflare KV (`env.PORTAL_KV`)
- * ou Cloudflare D1 (`env.PORTAL_DB`), mantendo exatamente este contrato JSON.
- */
 export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
-  if (context.env.PORTAL_KV) {
-    const kvUnits = await listUnitsFromKv(context.env);
+  const { request, env } = context;
+
+  const rate = checkRateLimit(`channels:${getClientIp(request)}`, 120, 60_000);
+  if (!rate.allowed) {
+    return jsonResponse(
+      { error: 'RATE_LIMITED', message: 'Muitas consultas ao catálogo.' },
+      429,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+
+  const device = await verifyDeviceCredentials(
+    env,
+    request.headers.get('X-Device-Id'),
+    request.headers.get('X-Device-Token'),
+  );
+  const adminAuth = device ? { ok: true } : await authenticateAdminRequest(request, env);
+  const accessKeyOk =
+    device || adminAuth.ok ? true : await verifyAccessKey(request, env);
+
+  if (!accessKeyOk) {
+    return jsonResponse(
+      {
+        error: 'UNAUTHORIZED',
+        message: 'Autenticação necessária para consultar catálogo de unidades.',
+      },
+      401,
+    );
+  }
+
+  if (env.PORTAL_KV) {
+    const kvUnits = await listUnitsFromKv(env);
     return jsonResponse({
       source: 'kv',
       units: kvUnits,
@@ -95,7 +121,7 @@ export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
     });
   }
 
-  const rawJson = context.env.PORTAL_CHANNELS_JSON?.trim();
+  const rawJson = env.PORTAL_CHANNELS_JSON?.trim();
 
   if (rawJson) {
     try {
@@ -108,7 +134,6 @@ export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
     } catch {
       return jsonResponse({
         source: 'default-fallback',
-        warning: 'PORTAL_CHANNELS_JSON inválido; usando catálogo padrão.',
         ...DEFAULT_CATALOG,
       });
     }

@@ -1,3 +1,5 @@
+import { escapeHtml } from './html-escape';
+
 export const ICONS = {
   micOff: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`,
   micOn: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`,
@@ -31,14 +33,15 @@ export interface BrandLockupOptions {
 
 export function renderBrandLockup({ variant, subtitle }: BrandLockupOptions): string {
   const wordmark = `<span class="saea-wordmark"><span class="saea-wordmark-saea">SAEA</span><span class="saea-wordmark-connect">Connect</span></span>`;
+  const safeSub = subtitle ? escapeHtml(subtitle) : '';
 
   if (variant === 'hero') {
     return `<div class="saea-lockup saea-lockup--hero">
       <span class="saea-lockup-mark">${ICONS.saeaMark}</span>
       ${wordmark}
       ${
-        subtitle
-          ? `<span class="saea-lockup-rule-h" aria-hidden="true"></span><span class="saea-lockup-sub">${subtitle}</span>`
+        safeSub
+          ? `<span class="saea-lockup-rule-h" aria-hidden="true"></span><span class="saea-lockup-sub">${safeSub}</span>`
           : ''
       }
     </div>`;
@@ -49,7 +52,7 @@ export function renderBrandLockup({ variant, subtitle }: BrandLockupOptions): st
     <span class="saea-lockup-rule" aria-hidden="true"></span>
     <div class="saea-lockup-body">
       ${wordmark}
-      ${subtitle ? `<span class="saea-lockup-sub">${subtitle}</span>` : ''}
+      ${safeSub ? `<span class="saea-lockup-sub">${safeSub}</span>` : ''}
     </div>
   </div>`;
 }

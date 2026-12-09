@@ -5,17 +5,31 @@ import {
   readJsonBody,
   verifyAccessKey,
 } from '../../_lib/http';
+import { verifyDeviceCredentialsDetailed } from '../../_lib/kv-store';
+import { checkRateLimit, getClientIp } from '../../_lib/rate-limit';
 
 interface RenegotiateRequestBody {
   sessionId?: string;
   accessKey?: string;
-  sessionDescription?: Record<string, unknown>;
+  sessionDescription?: {
+    type?: unknown;
+    sdp?: unknown;
+  };
 }
 
 export const onRequestPut: PagesFunction<PortalEnv> = async (context) => {
   const { request, env } = context;
-  const body = await readJsonBody<RenegotiateRequestBody>(request);
 
+  const rate = checkRateLimit(`sfu:${getClientIp(request)}`, 60, 60_000);
+  if (!rate.allowed) {
+    return jsonResponse(
+      { error: 'RATE_LIMITED', message: 'Muitas solicitações SFU. Aguarde.' },
+      429,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+
+  const body = await readJsonBody<RenegotiateRequestBody>(request, 65_536);
   if (!body) {
     return jsonResponse(
       { error: 'INVALID_BODY', message: 'Corpo JSON inválido.' },
@@ -23,7 +37,25 @@ export const onRequestPut: PagesFunction<PortalEnv> = async (context) => {
     );
   }
 
-  if (!verifyAccessKey(request, env, body.accessKey)) {
+  const deviceIdHeader = request.headers.get('X-Device-Id');
+  const deviceTokenHeader = request.headers.get('X-Device-Token');
+  let verifiedDevice = false;
+  if (deviceIdHeader || deviceTokenHeader) {
+    const auth = await verifyDeviceCredentialsDetailed(env, deviceIdHeader, deviceTokenHeader);
+    if (auth.status === 'kv_error') {
+      return jsonResponse(
+        {
+          error: 'KV_UNAVAILABLE',
+          message: 'Serviço temporariamente indisponível ao validar dispositivo.',
+        },
+        503,
+      );
+    }
+    verifiedDevice = auth.status === 'ok';
+  }
+  const keyOk = verifiedDevice ? true : await verifyAccessKey(request, env, body.accessKey);
+
+  if (!keyOk) {
     return jsonResponse(
       { error: 'UNAUTHORIZED', message: 'Chave de acesso do portal ausente ou inválida.' },
       401,
@@ -37,9 +69,17 @@ export const onRequestPut: PagesFunction<PortalEnv> = async (context) => {
     );
   }
 
-  if (!body.sessionDescription) {
+  const sdp = body.sessionDescription;
+  if (
+    !sdp ||
+    typeof sdp !== 'object' ||
+    (sdp.type !== 'offer' && sdp.type !== 'answer') ||
+    typeof sdp.sdp !== 'string' ||
+    !sdp.sdp.trim() ||
+    sdp.sdp.length > 32_768
+  ) {
     return jsonResponse(
-      { error: 'MISSING_SDP', message: 'sessionDescription é obrigatório para renegociar.' },
+      { error: 'MISSING_SDP', message: 'sessionDescription inválido ou ausente.' },
       400,
     );
   }
@@ -48,6 +88,6 @@ export const onRequestPut: PagesFunction<PortalEnv> = async (context) => {
     env,
     `/sessions/${encodeURIComponent(body.sessionId)}/renegotiate`,
     'PUT',
-    { sessionDescription: body.sessionDescription },
+    { sessionDescription: { type: sdp.type, sdp: sdp.sdp } },
   );
 };

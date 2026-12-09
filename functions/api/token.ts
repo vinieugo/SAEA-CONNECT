@@ -2,10 +2,16 @@ import {
   hasLiveKitConfig,
   resolveActiveTransport,
   sanitizeSlug,
+  sanitizeText,
   type PortalEnv,
 } from '../_lib/env';
 import { jsonResponse, readJsonBody, verifyAccessKey } from '../_lib/http';
-import { verifyDeviceCredentials } from '../_lib/kv-store';
+import {
+  listUnitsFromKv,
+  resolveAllowedRoomForDevice,
+  verifyDeviceCredentialsDetailed,
+  type StoredDevice,
+} from '../_lib/kv-store';
 import { signLiveKitToken } from '../_lib/livekit-jwt';
 import { checkRateLimit, getClientIp } from '../_lib/rate-limit';
 
@@ -34,60 +40,87 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
     );
   }
 
-  const body = (await readJsonBody<TokenRequestBody>(request)) ?? {};
+  const body = (await readJsonBody<TokenRequestBody>(request, 8192)) ?? {};
   let unitSlug = sanitizeSlug(body.unit, 48, 'unidade');
 
   const deviceIdHeader = request.headers.get('X-Device-Id');
   const deviceTokenHeader = request.headers.get('X-Device-Token');
-  const verifiedDevice = await verifyDeviceCredentials(
-    env,
-    deviceIdHeader,
-    deviceTokenHeader,
-  );
+  let verifiedDevice: StoredDevice | null = null;
 
-  if (verifiedDevice) {
-    // Dispositivo pareado fica estritamente travado à sua unidade atribuída no KV
-    unitSlug = verifiedDevice.unitId;
-  } else if (!verifyAccessKey(request, env, body.accessKey, unitSlug)) {
-    return jsonResponse(
-      {
-        error: 'UNAUTHORIZED',
-        message: `Chave de acesso ausente ou inválida para a unidade "${unitSlug}".`,
-      },
-      401,
+  if (deviceIdHeader || deviceTokenHeader) {
+    const deviceAuth = await verifyDeviceCredentialsDetailed(
+      env,
+      deviceIdHeader,
+      deviceTokenHeader,
     );
+    if (deviceAuth.status === 'kv_error') {
+      return jsonResponse(
+        {
+          error: 'KV_UNAVAILABLE',
+          message: 'Serviço temporariamente indisponível ao validar dispositivo.',
+        },
+        503,
+      );
+    }
+    if (deviceAuth.status !== 'ok') {
+      return jsonResponse(
+        {
+          error: 'DEVICE_UNAUTHORIZED',
+          message: 'Dispositivo não pareado ou revogado.',
+        },
+        401,
+      );
+    }
+    verifiedDevice = deviceAuth.device;
   }
 
-  const room = sanitizeSlug(body.room, 96, 'portal-principal');
-  if (!room.startsWith('portal-')) {
-    return jsonResponse(
-      {
-        error: 'INVALID_ROOM',
-        message: 'Nome de sala inválido para o Portal Escolar.',
-      },
-      400,
-    );
+  let room: string;
+  let displayName: string;
+
+  if (verifiedDevice) {
+    // Dispositivo pareado fica estritamente travado à sua unidade e sala atribuída no KV
+    unitSlug = verifiedDevice.unitId;
+    room = resolveAllowedRoomForDevice(verifiedDevice);
+    const units = await listUnitsFromKv(env);
+    const matchedUnit = units.find((u) => u.id === unitSlug);
+    displayName = matchedUnit?.name || verifiedDevice.label || unitSlug;
+  } else {
+    const keyOk = await verifyAccessKey(request, env, body.accessKey, unitSlug);
+    if (!keyOk) {
+      return jsonResponse(
+        {
+          error: 'UNAUTHORIZED',
+          message: `Chave de acesso ausente ou inválida para a unidade "${unitSlug}".`,
+        },
+        401,
+      );
+    }
+
+    room = sanitizeSlug(body.room, 96, 'portal-principal');
+    if (!room.startsWith('portal-')) {
+      return jsonResponse(
+        {
+          error: 'INVALID_ROOM',
+          message: 'Nome de sala inválido para o Portal Escolar.',
+        },
+        400,
+      );
+    }
+
+    const cleanName = sanitizeText(body.name, 80);
+    displayName = cleanName || unitSlug;
   }
 
   const sessionSuffix = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
   const identity = `${unitSlug}#${sessionSuffix}`;
-  const displayName =
-    typeof body.name === 'string' && body.name.trim()
-      ? body.name.trim().slice(0, 80)
-      : unitSlug;
 
   const metadata = JSON.stringify({
     unit: unitSlug,
-    extra: typeof body.metadata === 'string' ? body.metadata.slice(0, 200) : '',
+    extra: verifiedDevice ? '' : sanitizeText(body.metadata, 120),
   });
 
-  const requestedTransport = body.transport?.trim().toLowerCase();
-  const activeTransport =
-    requestedTransport === 'livekit' ||
-    requestedTransport === 'cloudflare' ||
-    requestedTransport === 'local'
-      ? requestedTransport
-      : resolveActiveTransport(env);
+  // Trava transporte ao configurado no servidor (nunca permite downgrade arbitrário via cliente)
+  const activeTransport = resolveActiveTransport(env);
 
   if (activeTransport === 'livekit') {
     if (!hasLiveKitConfig(env)) {
@@ -109,7 +142,7 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
       name: displayName,
       metadata,
       attributes: { unit: unitSlug },
-      ttlSeconds: 24 * 3600,
+      ttlSeconds: 15 * 60,
     });
 
     return jsonResponse({

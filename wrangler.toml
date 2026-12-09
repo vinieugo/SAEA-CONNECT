@@ -14,6 +14,10 @@ PORTAL_ALLOWED_ORIGIN = "https://saea-school-portal.pages.dev"
 binding = "PORTAL_KV"
 id = "ad3dc2659e3d434ca0f67093163c4598"
 
+# Opcional: origens extras permitidas no connect-src da CSP ao migrar para domínio próprio
+# (Nota: LIVEKIT_URL e CF_SFU_SIGNALING_WS_URL já são liberados automaticamente na CSP dinâmica)
+# PORTAL_CSP_CONNECT_ORIGINS = "https://turn.sua-rede.edu.br,wss://turn.sua-rede.edu.br"
+
 # IMPORTANTE: Nunca coloque segredos neste arquivo.
 # Configure os segredos via Cloudflare Pages Dashboard (Settings -> Environment variables)
 # ou via CLI:
@@ -22,6 +26,7 @@ id = "ad3dc2659e3d434ca0f67093163c4598"
 #   npx wrangler pages secret put LIVEKIT_API_SECRET
 #   npx wrangler pages secret put CF_SFU_APP_ID
 #   npx wrangler pages secret put CF_SFU_APP_TOKEN
+#   npx wrangler pages secret put PORTAL_ADMIN_KEY
 #   npx wrangler pages secret put PORTAL_ACCESS_KEY
 #
 # Para desenvolvimento local com `npm run pages:dev`, copie `.dev.vars.example` para `.dev.vars`.

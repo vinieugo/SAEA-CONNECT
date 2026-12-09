@@ -551,9 +551,12 @@ select {
   top: 12px;
   left: 12px;
   z-index: 8;
-  padding: 4px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px;
   border-radius: 999px;
-  background: rgba(10, 22, 42, 0.82);
+  background: rgba(10, 22, 42, 0.84);
   border: 1px solid rgba(56, 189, 248, 0.48);
   color: #e0f2fe;
   font-size: 0.72rem;
@@ -562,16 +565,62 @@ select {
   opacity: 0;
   transform: translateY(-4px);
   pointer-events: none;
-  transition: opacity 0.25s ease, transform 0.25s ease;
+  transition: opacity 0.25s ease, transform 0.25s ease, border-color 0.25s ease;
+}
+
+.portal-tile-presence::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.8);
+  animation: presencePulse 2s ease-in-out infinite;
+}
+
+@keyframes presencePulse {
+  0%,
+  100% {
+    transform: scale(0.95);
+    opacity: 0.75;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 1;
+  }
 }
 
 .portal-tile.is-remote-present {
   border-color: rgba(56, 189, 248, 0.52);
 }
 
-.portal-tile.is-remote-present .portal-tile-presence {
+.portal-tile.is-remote-present .portal-tile-presence,
+.portal-tile.is-speaking .portal-tile-presence {
   opacity: 1;
   transform: translateY(0);
+}
+
+.portal-tile.is-speaking .portal-tile-presence {
+  border-color: rgba(34, 197, 94, 0.65);
+  color: #dcfce7;
+}
+
+.portal-tile.is-speaking .portal-tile-presence::before {
+  background: #22c55e;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.85);
+}
+
+.portal-tile.is-promoted {
+  animation: tilePromotedGlow 1.6s ease-out;
+}
+
+@keyframes tilePromotedGlow {
+  0% {
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.65), 0 0 26px rgba(56, 189, 248, 0.35);
+  }
+  100% {
+    box-shadow: none;
+  }
 }
 
 .portal-tile-greeting {
@@ -1333,6 +1382,24 @@ select {
 .portal-status-pill.is-visible {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
+}
+
+.portal-status-pill.is-actionable {
+  pointer-events: auto;
+  cursor: pointer;
+  background: rgba(14, 34, 62, 0.94);
+  border-color: rgba(56, 189, 248, 0.6);
+  box-shadow: 0 8px 28px rgba(2, 6, 23, 0.55);
+  transition: opacity 0.22s ease, transform 0.22s ease, background-color 0.18s ease, border-color 0.18s ease;
+}
+
+.portal-status-pill.is-actionable:hover {
+  background: rgba(20, 48, 86, 0.98);
+  border-color: rgba(125, 211, 252, 0.85);
+}
+
+.portal-status-pill.is-actionable:active {
+  transform: translateX(-50%) translateY(1px) scale(0.98);
 }
 
 .portal-status-pill[data-tone='info'] {
@@ -2497,8 +2564,21 @@ select {
   color: #ffe4e6;
 }
 
+.admin-qr-banner.is-confirm {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  flex-wrap: wrap;
+}
+
+.admin-qr-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .admin-qr-banner button {
-  padding: 6px;
+  padding: 6px 12px;
   min-height: 32px;
 }
 

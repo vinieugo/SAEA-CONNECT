@@ -27,7 +27,7 @@ export function isOriginAllowed(env: PortalEnv, request: Request): boolean {
   }
   const reqOrigin = request.headers.get('Origin')?.trim();
   if (!reqOrigin) {
-    // Requisições sem header Origin (ex.: server-to-server) continuam sujeitas à PORTAL_ACCESS_KEY
+    // Requisições sem header Origin (ex.: server-to-server) continuam sujeitas à autenticação
     return true;
   }
   try {
@@ -48,7 +48,7 @@ export function corsHeaders(env: PortalEnv, request: Request): Record<string, st
   const headers: Record<string, string> = {
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
     'Access-Control-Allow-Headers':
-      'Content-Type, X-Portal-Key, X-Admin-Key, X-Device-Id, X-Device-Token',
+      'Content-Type, X-Portal-Key, X-Admin-Key, X-Device-Id, X-Device-Token, X-Pair-Secret',
     'Access-Control-Max-Age': '86400',
   };
 
@@ -87,30 +87,33 @@ export function jsonResponse(
   });
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+/**
+ * Comparação em tempo constante via digest SHA-256 (elimina vazamento de comprimento).
+ */
+export async function constantTimeSecretEqual(a: string, b: string): Promise<boolean> {
   const encoder = new TextEncoder();
-  const bytesA = encoder.encode(a);
-  const bytesB = encoder.encode(b);
-  const maxLen = Math.max(bytesA.length, bytesB.length);
-  let diff = bytesA.length ^ bytesB.length;
-
-  for (let i = 0; i < maxLen; i += 1) {
-    const byteA = i < bytesA.length ? bytesA[i] : 0;
-    const byteB = i < bytesB.length ? bytesB[i] : 0;
-    diff |= byteA ^ byteB;
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(a)),
+    crypto.subtle.digest('SHA-256', encoder.encode(b)),
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  let diff = 0;
+  for (let i = 0; i < 32; i += 1) {
+    diff |= bytesA[i] ^ bytesB[i];
   }
-
   return diff === 0;
 }
 
-export function verifyAccessKey(
+export async function verifyAccessKey(
   request: Request,
   env: PortalEnv,
   bodyKey?: unknown,
   targetUnit?: string,
-): boolean {
+): Promise<boolean> {
+  // FAIL-CLOSED: nunca libera acesso se nenhuma chave foi configurada no servidor
   if (!hasAnyAccessKey(env)) {
-    return true;
+    return false;
   }
 
   const headerKey = request.headers.get('X-Portal-Key')?.trim() ?? '';
@@ -122,7 +125,7 @@ export function verifyAccessKey(
   }
 
   const masterKey = env.PORTAL_ACCESS_KEY?.trim();
-  if (masterKey && constantTimeEqual(provided, masterKey)) {
+  if (masterKey && (await constantTimeSecretEqual(provided, masterKey))) {
     return true;
   }
 
@@ -130,7 +133,7 @@ export function verifyAccessKey(
     const unitSlug = sanitizeSlug(targetUnit, 48, '');
     const unitKeys = parseUnitKeys(env);
     const expectedUnitKey = unitSlug ? unitKeys[unitSlug] : undefined;
-    if (expectedUnitKey && constantTimeEqual(provided, expectedUnitKey)) {
+    if (expectedUnitKey && (await constantTimeSecretEqual(provided, expectedUnitKey))) {
       return true;
     }
   }
@@ -138,17 +141,33 @@ export function verifyAccessKey(
   return false;
 }
 
-export async function readJsonBody<T>(request: Request): Promise<T | null> {
+export async function readJsonBody<T>(
+  request: Request,
+  maxBytes = 32_768,
+): Promise<T | null> {
   try {
-    const contentType = request.headers.get('Content-Type') ?? '';
+    const contentType = request.headers.get('Content-Type')?.toLowerCase() ?? '';
     if (!contentType.includes('application/json')) {
-      const text = await request.text();
-      if (!text.trim()) {
+      return null;
+    }
+
+    const contentLengthHeader = request.headers.get('Content-Length');
+    if (contentLengthHeader) {
+      const declared = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(declared) && declared > maxBytes) {
         return null;
       }
-      return JSON.parse(text) as T;
     }
-    return (await request.json()) as T;
+
+    const text = await request.text();
+    if (!text.trim()) {
+      return null;
+    }
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      return null;
+    }
+
+    return JSON.parse(text) as T;
   } catch {
     return null;
   }
@@ -167,6 +186,17 @@ export async function proxyCloudflareSfu(
         message: 'Configure CF_SFU_APP_ID e CF_SFU_APP_TOKEN nas variáveis de ambiente.',
       },
       503,
+    );
+  }
+
+  if (
+    !pathSuffix.startsWith('/sessions/') ||
+    pathSuffix.includes('..') ||
+    /[\u0000-\u001F\u007F]/.test(pathSuffix)
+  ) {
+    return jsonResponse(
+      { error: 'INVALID_SFU_PATH', message: 'Caminho SFU inválido.' },
+      400,
     );
   }
 
@@ -189,15 +219,21 @@ export async function proxyCloudflareSfu(
     try {
       parsed = text ? JSON.parse(text) : {};
     } catch {
-      parsed = { raw: text };
+      return jsonResponse(
+        {
+          error: 'CF_SFU_UPSTREAM_ERROR',
+          message: 'Resposta inválida recebida do serviço SFU.',
+        },
+        upstream.status >= 400 ? upstream.status : 502,
+      );
     }
 
     return jsonResponse(parsed, upstream.status);
-  } catch (err) {
+  } catch {
     return jsonResponse(
       {
         error: 'CF_SFU_UPSTREAM_ERROR',
-        message: err instanceof Error ? err.message : 'Falha ao contatar Cloudflare Realtime SFU.',
+        message: 'Falha na comunicação com o serviço SFU.',
       },
       502,
     );

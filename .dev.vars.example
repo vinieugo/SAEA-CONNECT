@@ -4,8 +4,11 @@
 PORTAL_TRANSPORT=auto
 PORTAL_DEFAULT_QUALITY=balanced
 PORTAL_ALLOWED_ORIGIN=*
+# Obrigatório para acessar o Console Admin (/) em modo fail-closed:
 PORTAL_ADMIN_KEY=
+# Obrigatório para acessar /portal sem pareamento de tela (/tela):
 PORTAL_ACCESS_KEY=
+# PORTAL_CSP_CONNECT_ORIGINS=
 
 # Descomente e preencha para testar com LiveKit localmente:
 # LIVEKIT_URL=wss://seu-projeto.livekit.cloud

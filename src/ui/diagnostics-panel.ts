@@ -118,29 +118,16 @@ export class DiagnosticsPanel {
         ? 'Desativado'
         : snapshot.presenceMode === 'ambient'
           ? 'Ambiente (5 fps)'
-          : 'Ativo (30 fps)',
+          : snapshot.presenceActivity !== undefined
+            ? `Ativo (30 fps · ${snapshot.presenceActivity}%)`
+            : 'Ativo (30 fps)',
     );
     this.setVal('reconnects', String(snapshot.reconnectCount));
 
     const secEl = this.fields.get('security');
     if (secEl) {
-      if (snapshot.corsRestricted === undefined && snapshot.accessKeyEnabled === undefined) {
-        secEl.textContent = 'Local / Offline';
-        secEl.classList.remove('is-warning');
-      } else if (snapshot.corsRestricted && snapshot.accessKeyEnabled) {
-        secEl.textContent = 'Protegido (CORS + Chave)';
-        secEl.classList.remove('is-warning');
-      } else {
-        const gaps: string[] = [];
-        if (!snapshot.corsRestricted) {
-          gaps.push('CORS aberto (*)');
-        }
-        if (!snapshot.accessKeyEnabled) {
-          gaps.push('Sem chave');
-        }
-        secEl.textContent = gaps.join(' · ');
-        secEl.classList.add('is-warning');
-      }
+      secEl.textContent = snapshot.securityLabel ?? 'Protegido';
+      secEl.classList.toggle('is-warning', snapshot.securityProtected === false);
       secEl.title = secEl.textContent;
     }
   }

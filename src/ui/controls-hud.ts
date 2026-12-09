@@ -1,5 +1,9 @@
 import { QUALITY_PRESETS } from '../config/presets';
 import { isHorionSpecificLabel, type MediaDeviceOption } from '../media/devices';
+import {
+  ALLOWED_GREETINGS,
+  ALLOWED_REACTIONS,
+} from '../transport/signal-sanitizer';
 import type {
   FitMode,
   MicPolicyMode,
@@ -242,8 +246,7 @@ export class ControlsHud {
 
     const emojiRow = document.createElement('div');
     emojiRow.className = 'portal-emojis-row';
-    const reactionList: ReactionEmoji[] = ['👋', '❤️', '⭐', '😂'];
-    for (const emoji of reactionList) {
+    for (const emoji of ALLOWED_REACTIONS) {
       const rBtn = document.createElement('button');
       rBtn.type = 'button';
       rBtn.className = 'reaction-btn';
@@ -259,8 +262,7 @@ export class ControlsHud {
 
     const greetingsRow = document.createElement('div');
     greetingsRow.className = 'portal-greetings-row';
-    const quickGreetings = ['Bom dia!', 'Bom intervalo!', 'Tudo bem aí?', 'Parabéns!'];
-    for (const phrase of quickGreetings) {
+    for (const phrase of ALLOWED_GREETINGS) {
       const gBtn = document.createElement('button');
       gBtn.type = 'button';
       gBtn.className = 'greeting-chip-btn';

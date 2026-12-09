@@ -37,6 +37,7 @@ export class ScreenView {
   private currentTrafficVersion = 0;
   private currentTraffic: TrafficSettings | undefined;
   private currentDeviceId = '';
+  private isMounting = false;
   private destroyed = false;
   private accumRxBytes = 0;
   private accumTxBytes = 0;
@@ -50,29 +51,45 @@ export class ScreenView {
   }
 
   async mount(): Promise<void> {
-    const creds = getDeviceCredentials();
-    if (!creds) {
-      await this.startPairingFlow();
+    if (this.destroyed || this.isMounting) {
       return;
     }
+    this.isMounting = true;
+    try {
+      const creds = getDeviceCredentials();
+      if (!creds) {
+        await this.startPairingFlow();
+        return;
+      }
 
-    const remote = await this.fetchDeviceConfig(creds);
-    if (this.destroyed) {
-      return;
+      const remote = await this.fetchDeviceConfig(creds);
+      if (this.destroyed) {
+        return;
+      }
+
+      if (remote === 'unauthorized') {
+        const confirmed = await this.confirmUnauthorized(creds);
+        if (this.destroyed) {
+          return;
+        }
+        if (confirmed) {
+          clearDeviceCredentials();
+          await this.startPairingFlow('Esta tela foi desvinculada pelo administrador. Gere um novo pareamento.');
+          return;
+        }
+        this.renderOfflineRetry(creds);
+        return;
+      }
+
+      if (!remote) {
+        this.renderOfflineRetry(creds);
+        return;
+      }
+
+      await this.launchManagedPortal(creds, remote);
+    } finally {
+      this.isMounting = false;
     }
-
-    if (remote === 'unauthorized') {
-      clearDeviceCredentials();
-      await this.startPairingFlow('Esta tela foi desvinculada pelo administrador. Gere um novo pareamento.');
-      return;
-    }
-
-    if (!remote) {
-      this.renderOfflineRetry(creds);
-      return;
-    }
-
-    await this.launchManagedPortal(creds, remote);
   }
 
   destroy(): void {
@@ -169,10 +186,11 @@ export class ScreenView {
     this.host.appendChild(page);
 
     try {
-      const resp = await fetch('/api/device/pair', { method: 'POST' });
+      const resp = await this.fetchWithTimeout('/api/device/pair', { method: 'POST' }, 10_000);
       const data = (await resp.json()) as {
         code?: string;
         deviceId?: string;
+        claimSecret?: string;
         message?: string;
       };
       if (!resp.ok || !data.code || !data.deviceId) {
@@ -183,6 +201,7 @@ export class ScreenView {
 
       const code = data.code;
       const deviceId = data.deviceId;
+      const claimSecret = data.claimSecret ?? '';
       codeBox.textContent = code;
       statusLine.textContent = `Aguardando aprovação em ${window.location.origin}...`;
 
@@ -207,9 +226,13 @@ export class ScreenView {
           return;
         }
         try {
-          const check = await fetch(
+          const check = await this.fetchWithTimeout(
             `/api/device/pair?code=${encodeURIComponent(code)}&deviceId=${encodeURIComponent(deviceId)}`,
-            { cache: 'no-store' },
+            {
+              cache: 'no-store',
+              headers: claimSecret ? { 'X-Pair-Secret': claimSecret } : undefined,
+            },
+            8000,
           );
           if (check.status === 404) {
             this.clearTimers();
@@ -244,12 +267,15 @@ export class ScreenView {
   }
 
   private renderOfflineRetry(creds: DeviceCredentials): void {
+    this.clearTimers();
     this.host.innerHTML = '';
     const page = document.createElement('main');
     page.className = 'pairing-page';
     const card = document.createElement('section');
     card.className = 'pairing-card';
-    card.innerHTML = `${renderBrandLockup({ variant: 'hero', subtitle: 'Conexão Interrompida' })}<h1>Sem conexão com o servidor</h1><p>Esta tela já está vinculada (${creds.deviceId}). Tentando reconectar automaticamente...</p>`;
+    card.innerHTML = `${renderBrandLockup({ variant: 'hero', subtitle: 'Conexão Interrompida' })}<h1>Sem conexão com o servidor</h1>`;
+    const msg = document.createElement('p');
+    msg.append('Esta tela já está vinculada (', document.createTextNode(creds.deviceId), '). Tentando reconectar automaticamente...');
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
     retryBtn.className = 'btn btn-primary';
@@ -257,29 +283,60 @@ export class ScreenView {
     retryBtn.addEventListener('click', () => {
       void this.mount();
     });
-    card.appendChild(retryBtn);
+    card.append(msg, retryBtn);
     page.appendChild(card);
     this.host.appendChild(page);
 
-    this.syncTimer = window.setInterval(() => {
+    this.syncTimer = window.setTimeout(() => {
+      this.syncTimer = null;
       if (!this.destroyed) {
         void this.mount();
       }
     }, 10_000);
   }
 
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit = {},
+    timeoutMs = 10_000,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, {
+        ...init,
+        signal: controller.signal,
+      });
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  private async confirmUnauthorized(creds: DeviceCredentials): Promise<boolean> {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 2500));
+    if (this.destroyed) {
+      return false;
+    }
+    const retry = await this.fetchDeviceConfig(creds);
+    return retry === 'unauthorized';
+  }
+
   private async fetchDeviceConfig(
     creds: DeviceCredentials,
   ): Promise<RemoteDeviceConfig | 'unauthorized' | null> {
     try {
-      const resp = await fetch('/api/device/config', {
-        headers: {
-          'X-Device-Id': creds.deviceId,
-          'X-Device-Token': creds.deviceToken,
-          Accept: 'application/json',
+      const resp = await this.fetchWithTimeout(
+        '/api/device/config',
+        {
+          headers: {
+            'X-Device-Id': creds.deviceId,
+            'X-Device-Token': creds.deviceToken,
+            Accept: 'application/json',
+          },
+          cache: 'no-store',
         },
-        cache: 'no-store',
-      });
+        10_000,
+      );
       if (resp.status === 401) {
         return 'unauthorized';
       }
@@ -314,7 +371,6 @@ export class ScreenView {
     // Zona oculta de gesto de 4s no canto superior esquerdo (Menu Técnico Admin para APK/Kiosk)
     const adminZone = document.createElement('div');
     adminZone.className = 'screen-admin-zone';
-    adminZone.title = 'Segure 4s para menu do administrador';
     const cancelHold = () => {
       if (this.holdTimer !== null) {
         window.clearTimeout(this.holdTimer);
@@ -333,14 +389,15 @@ export class ScreenView {
     adminZone.addEventListener('pointerleave', cancelHold);
     this.host.appendChild(adminZone);
 
+    const isMirror = remote.mode === 'mirror' && Boolean(remote.peerUnitId);
     const portalConfig: PortalConfig = {
       unit: remote.unitId,
       unitName: remote.unitName || remote.unitId,
-      peer: undefined,
-      peerName: undefined,
+      peer: isMirror ? remote.peerUnitId : undefined,
+      peerName: isMirror ? remote.peerName : undefined,
       channel: remote.channel || 'rede-saea',
-      mode: 'grid',
-      rotateSeconds: 0,
+      mode: isMirror ? 'mirror' : 'grid',
+      rotateSeconds: remote.rotateSeconds || 0,
       quality: remote.traffic?.expandedQuality ?? remote.quality,
       transport: 'auto',
       activeHours: remote.activeHours || remote.traffic?.defaultActiveHours || undefined,
@@ -400,8 +457,16 @@ export class ScreenView {
       return;
     }
     if (next === 'unauthorized') {
-      clearDeviceCredentials();
-      await this.startPairingFlow('Acesso desta tela foi revogado pelo administrador.');
+      const confirmed = await this.confirmUnauthorized(creds);
+      if (this.destroyed) {
+        return;
+      }
+      if (confirmed) {
+        clearDeviceCredentials();
+        await this.startPairingFlow('Acesso desta tela foi revogado pelo administrador.');
+        return;
+      }
+      this.scheduleNextSync(creds);
       return;
     }
     const nextTrafficVersion = next?.traffic?.version ?? 0;
@@ -460,19 +525,23 @@ export class ScreenView {
     const secToSend = this.accumActiveSec;
 
     try {
-      const resp = await fetch('/api/device/telemetry', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Device-Id': creds.deviceId,
-          'X-Device-Token': creds.deviceToken,
+      const resp = await this.fetchWithTimeout(
+        '/api/device/telemetry',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Device-Id': creds.deviceId,
+            'X-Device-Token': creds.deviceToken,
+          },
+          body: JSON.stringify({
+            rxBytes: rxToSend,
+            txBytes: txToSend,
+            activeSeconds: secToSend,
+          }),
         },
-        body: JSON.stringify({
-          rxBytes: rxToSend,
-          txBytes: txToSend,
-          activeSeconds: secToSend,
-        }),
-      });
+        10_000,
+      );
       if (resp.ok) {
         this.accumRxBytes = 0;
         this.accumTxBytes = 0;
@@ -496,7 +565,21 @@ export class ScreenView {
 
     const form = document.createElement('form');
     form.className = 'portal-modal-card';
-    form.innerHTML = `<div class="portal-modal-icon">${ICONS.lock}</div><h2>Menu do Administrador</h2><p>ID da tela: <code>${this.currentDeviceId}</code><br/>Informe a senha de administrador para desvincular esta tela.</p>`;
+    const iconWrap = document.createElement('div');
+    iconWrap.className = 'portal-modal-icon';
+    iconWrap.innerHTML = ICONS.lock;
+    const heading = document.createElement('h2');
+    heading.textContent = 'Menu do Administrador';
+    const desc = document.createElement('p');
+    const codeEl = document.createElement('code');
+    codeEl.textContent = this.currentDeviceId;
+    desc.append(
+      'ID da tela: ',
+      codeEl,
+      document.createElement('br'),
+      'Informe a senha de administrador para desvincular e revogar esta tela.',
+    );
+    form.append(iconWrap, heading, desc);
 
     const passInput = document.createElement('input');
     passInput.type = 'password';
@@ -534,18 +617,27 @@ export class ScreenView {
         return;
       }
       try {
-        const resp = await fetch('/api/admin/devices', {
-          headers: { 'X-Admin-Key': key },
+        unpairBtn.disabled = true;
+        const resp = await fetch('/api/admin/unpair-device', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deviceId: this.currentDeviceId,
+            password: key,
+          }),
         });
+        const data = (await resp.json().catch(() => ({}))) as { message?: string };
         if (!resp.ok) {
-          errEl.textContent = 'Senha de administrador incorreta.';
+          errEl.textContent = data.message || 'Senha de administrador incorreta.';
           return;
         }
         overlay.remove();
         clearDeviceCredentials();
-        await this.startPairingFlow('Tela desvinculada localmente pelo administrador.');
+        await this.startPairingFlow('Tela desvinculada e revogada pelo administrador.');
       } catch {
         errEl.textContent = 'Erro ao validar senha com o servidor.';
+      } finally {
+        unpairBtn.disabled = false;
       }
     });
 

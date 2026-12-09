@@ -7,6 +7,23 @@ interface SseClient {
   res: ServerResponse;
 }
 
+const VALID_LAN_ID_RE = /^[a-zA-Z0-9_-]{1,96}$/;
+const MAX_LAN_ROOMS = 50;
+const MAX_CLIENTS_PER_ROOM = 30;
+
+function isSameLanOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (!origin || !host) {
+    return true;
+  }
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
 function lanSignalingPlugin(): Plugin {
   const rooms = new Map<string, Set<SseClient>>();
 
@@ -14,10 +31,17 @@ function lanSignalingPlugin(): Plugin {
     middlewares.use('/__saea_lan_signal', (req: IncomingMessage, res: ServerResponse) => {
       const url = new URL(req.url ?? '/', 'http://localhost');
 
+      if (!isSameLanOrigin(req)) {
+        res.statusCode = 403;
+        res.end();
+        return;
+      }
+
       if (req.method === 'GET') {
         if (url.searchParams.get('probe') === '1') {
           res.writeHead(204, {
             'X-SAEA-LAN-Signal': '1',
+            'X-Content-Type-Options': 'nosniff',
             'Cache-Control': 'no-store',
           });
           res.end();
@@ -26,20 +50,37 @@ function lanSignalingPlugin(): Plugin {
 
         const room = url.searchParams.get('room')?.trim() || 'portal-principal';
         const clientId = url.searchParams.get('clientId')?.trim() || '';
+        if (!VALID_LAN_ID_RE.test(room) || !VALID_LAN_ID_RE.test(clientId)) {
+          res.statusCode = 400;
+          res.end();
+          return;
+        }
+
+        let roomClients = rooms.get(room);
+        if (!roomClients) {
+          if (rooms.size >= MAX_LAN_ROOMS) {
+            res.statusCode = 503;
+            res.end();
+            return;
+          }
+          roomClients = new Set<SseClient>();
+          rooms.set(room, roomClients);
+        }
+        if (roomClients.size >= MAX_CLIENTS_PER_ROOM) {
+          res.statusCode = 429;
+          res.end();
+          return;
+        }
 
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
+          'X-Content-Type-Options': 'nosniff',
           Connection: 'keep-alive',
           'X-SAEA-LAN-Signal': '1',
         });
         res.write(': connected\n\n');
 
-        let roomClients = rooms.get(room);
-        if (!roomClients) {
-          roomClients = new Set<SseClient>();
-          rooms.set(room, roomClients);
-        }
         const entry: SseClient = { clientId, res };
         roomClients.add(entry);
 
@@ -60,6 +101,13 @@ function lanSignalingPlugin(): Plugin {
       }
 
       if (req.method === 'POST') {
+        const contentType = req.headers['content-type'] ?? '';
+        if (!contentType.toLowerCase().includes('application/json')) {
+          res.statusCode = 415;
+          res.end();
+          return;
+        }
+
         const chunks: Buffer[] = [];
         let totalBytes = 0;
         let aborted = false;
@@ -91,8 +139,9 @@ function lanSignalingPlugin(): Plugin {
             };
             if (
               typeof parsed.room !== 'string' ||
-              !parsed.room.trim() ||
+              !VALID_LAN_ID_RE.test(parsed.room.trim()) ||
               typeof parsed.fromId !== 'string' ||
+              !VALID_LAN_ID_RE.test(parsed.fromId.trim()) ||
               !parsed.payload ||
               typeof parsed.payload !== 'object'
             ) {

@@ -7,6 +7,7 @@ export interface PortalEnv {
   PORTAL_TRANSPORT?: string;
   PORTAL_DEFAULT_QUALITY?: string;
   PORTAL_ALLOWED_ORIGIN?: string;
+  PORTAL_CSP_CONNECT_ORIGINS?: string;
   PORTAL_ACCESS_KEY?: string;
   PORTAL_ADMIN_KEY?: string;
   PORTAL_UNIT_KEYS_JSON?: string;
@@ -77,6 +78,31 @@ export function sanitizeSlug(value: unknown, maxLen = 64, fallback = 'unidade'):
 
 export function isValidSessionId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{8,128}$/.test(value);
+}
+
+export function isValidDeviceId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{8,64}$/.test(value);
+}
+
+export function sanitizeText(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string' || maxLen <= 0) {
+    return '';
+  }
+  return value
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+const STRICT_ACTIVE_HOURS_RE = /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/;
+
+export function normalizeActiveHours(value: unknown): string {
+  if (typeof value !== 'string') {
+    return '';
+  }
+  const trimmed = value.trim().slice(0, 16);
+  return STRICT_ACTIVE_HOURS_RE.test(trimmed) ? trimmed : '';
 }
 
 export function parseUnitKeys(env: PortalEnv): Record<string, string> {

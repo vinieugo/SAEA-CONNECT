@@ -56,6 +56,7 @@ export type PortalSignal =
       fromUnit: string;
       fromName: string;
       present: boolean;
+      activity?: number;
       sentAt: number;
     }
   | {
@@ -150,22 +151,19 @@ export interface DiagnosticsSnapshot {
   audioEnabled: boolean;
   peerCount: number;
   presenceMode?: 'active' | 'ambient' | 'off';
-  corsRestricted?: boolean;
-  accessKeyEnabled?: boolean;
+  presenceActivity?: number;
+  securityLabel?: string;
+  securityProtected?: boolean;
   updatedAt: number;
 }
 
 export interface ServerPublicConfig {
   transport: ResolvedTransport;
-  configuredTransport: TransportMode;
-  livekitConfigured: boolean;
-  cloudflareSfuConfigured: boolean;
   defaultQuality: QualityPresetId;
   requiresAccessKey: boolean;
-  corsRestricted?: boolean;
-  accessKeyEnabled?: boolean;
   iceServers: RTCIceServer[];
   cfSignalingWsUrl: string | null;
+  fromFallback?: boolean;
 }
 
 export type RouteMatch =

@@ -108,7 +108,11 @@ export class StaticChannelDirectory implements ChannelDirectoryProvider {
   }
 }
 
-export async function fetchChannelDirectory(): Promise<{
+export async function fetchChannelDirectory(auth?: {
+  deviceId?: string;
+  deviceToken?: string;
+  accessKey?: string;
+}): Promise<{
   units: SchoolUnit[];
   channels: ChannelDefinition[];
 }> {
@@ -118,7 +122,17 @@ export async function fetchChannelDirectory(): Promise<{
   try {
     const response = await fetch('/api/channels', {
       signal: controller.signal,
-      headers: { Accept: 'application/json' },
+      credentials: 'same-origin',
+      headers: {
+        Accept: 'application/json',
+        ...(auth?.accessKey ? { 'X-Portal-Key': auth.accessKey } : {}),
+        ...(auth?.deviceId && auth?.deviceToken
+          ? {
+              'X-Device-Id': auth.deviceId,
+              'X-Device-Token': auth.deviceToken,
+            }
+          : {}),
+      },
     });
     if (!response.ok) {
       return { units: DEFAULT_UNITS, channels: DEFAULT_CHANNELS };

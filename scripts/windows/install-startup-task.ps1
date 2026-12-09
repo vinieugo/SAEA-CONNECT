@@ -9,24 +9,41 @@
 
 [CmdletBinding()]
 param(
+  [ValidatePattern('^[a-zA-Z0-9_-]{1,64}$')]
   [string]$TaskName = "SAEA-Portal-Kiosk",
+  [ValidatePattern('^https?://[^\s"`$;&|<>]+$')]
   [string]$BaseUrl = "https://seu-portal.pages.dev",
+  [ValidatePattern('^[a-zA-Z0-9_-]{1,48}$')]
   [string]$Unit = "sp-norte",
+  [ValidatePattern('^[a-zA-Z0-9_-]{0,48}$')]
   [string]$Peer = "rj-sul",
+  [ValidatePattern('^[a-zA-Z0-9_-]{0,64}$')]
   [string]$Channel = "",
   [ValidateSet("mirror", "grid")]
   [string]$Mode = "mirror",
   [ValidateSet("eco", "balanced", "hd")]
   [string]$Quality = "balanced",
+  [ValidatePattern('^[a-zA-Z0-9 _.-]{0,48}$')]
   [string]$Camera = "Horion",
   [int]$Rotate = 0,
   [int]$AutoMute = 0,
+  [ValidatePattern('^[^"`$;&|<>]*$')]
   [string]$AccessKey = "",
   [ValidateSet("edge", "chrome")]
   [string]$Browser = "edge"
 )
 
 $ErrorActionPreference = "Stop"
+
+$parsedUrl = [Uri]$BaseUrl
+$isLocalHost = $parsedUrl.Host -eq "localhost" -or $parsedUrl.Host -eq "127.0.0.1"
+if ($parsedUrl.Scheme -ne "https" -and -not ($isLocalHost -and $parsedUrl.Scheme -eq "http")) {
+  throw "BaseUrl insegura ('$BaseUrl'). Use HTTPS para enderecos remotos."
+}
+
+if (-not [string]::IsNullOrWhiteSpace($AccessKey)) {
+  Write-Warning "[SAEA Portal] -AccessKey fica armazenada nos argumentos da Tarefa Agendada do Windows. Prefira usar o pareamento por dispositivo em '/tela'."
+}
 
 $scriptPath = Join-Path $PSScriptRoot "start-portal-kiosk.ps1"
 if (-not (Test-Path -LiteralPath $scriptPath)) {

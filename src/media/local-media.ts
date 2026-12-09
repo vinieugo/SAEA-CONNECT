@@ -9,6 +9,7 @@ import {
 
 export interface LocalMediaCallbacks {
   onVideoTrackChange?: (track: MediaStreamTrack) => void;
+  onAudioTrackEnded?: () => void;
   onDevicesChange?: (devices: {
     cameras: MediaDeviceOption[];
     microphones: MediaDeviceOption[];
@@ -41,6 +42,9 @@ export class LocalMediaManager {
   private canvasTimer: number | null = null;
   private deviceChangeTimer: number | null = null;
   private recoveryTimer: number | null = null;
+  private cameraRecoveryAttempts = 0;
+  private deviceChangeRegistered = false;
+  private suspended = false;
   private destroyed = false;
 
   private readonly handleDeviceChangeBound = () => {
@@ -69,9 +73,8 @@ export class LocalMediaManager {
   }
 
   async start(): Promise<MediaStreamTrack> {
-    if (navigator.mediaDevices?.addEventListener) {
-      navigator.mediaDevices.addEventListener('devicechange', this.handleDeviceChangeBound);
-    }
+    this.suspended = false;
+    this.ensureDeviceChangeListener();
 
     if (this.demoCamera) {
       await this.refreshDeviceList();
@@ -100,6 +103,7 @@ export class LocalMediaManager {
           bestAfterPermission.deviceId,
           false,
           false,
+          true,
         );
       }
     }
@@ -107,11 +111,22 @@ export class LocalMediaManager {
     return track;
   }
 
+  private ensureDeviceChangeListener(): void {
+    if (!this.deviceChangeRegistered && navigator.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', this.handleDeviceChangeBound);
+      this.deviceChangeRegistered = true;
+    }
+  }
+
   getVideoTrack(): MediaStreamTrack | null {
     return this.videoTrack;
   }
 
   getAudioTrack(): MediaStreamTrack | null {
+    if (this.audioTrack && this.audioTrack.readyState !== 'live') {
+      this.audioTrack = null;
+      return null;
+    }
     return this.audioTrack;
   }
 
@@ -140,6 +155,8 @@ export class LocalMediaManager {
   }
 
   async retryCamera(): Promise<MediaStreamTrack> {
+    this.suspended = false;
+    this.ensureDeviceChangeListener();
     await this.refreshDeviceList();
     const preferred = pickPreferredCamera(this.cameras, this.unit, this.cameraQuery);
     return this.acquireCameraTrack(preferred?.deviceId || undefined, true, true);
@@ -203,12 +220,25 @@ export class LocalMediaManager {
     await this.acquireCameraTrack(this.activeCameraId ?? undefined, true);
   }
 
+  selectPreferredMicrophone(deviceId: string): void {
+    this.activeMicId = deviceId;
+    const chosen = this.microphones.find((m) => m.deviceId === deviceId);
+    saveDevicePreference('mic', this.unit, deviceId, chosen?.label || 'Microfone');
+    this.callbacks.onDevicesChange?.({
+      cameras: this.cameras,
+      microphones: this.microphones,
+      activeCameraId: this.activeCameraId,
+      activeMicId: this.activeMicId,
+    });
+  }
+
   async enableAudio(preferredMicId?: string): Promise<MediaStreamTrack> {
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Captura de áudio não suportada neste navegador.');
     }
 
-    this.disableAudio();
+    const prevTrack =
+      this.audioTrack && this.audioTrack.readyState === 'live' ? this.audioTrack : null;
     await this.refreshDeviceList();
 
     const targetMic =
@@ -216,19 +246,72 @@ export class LocalMediaManager {
         ? this.microphones.find((m) => m.deviceId === preferredMicId)
         : null) ?? pickPreferredMicrophone(this.microphones, this.unit, this.cameraQuery);
 
-    const audioConstraints: MediaTrackConstraints = {
-      ...AUDIO_CONSTRAINTS,
-      ...(targetMic?.deviceId ? { deviceId: { ideal: targetMic.deviceId } } : {}),
-    };
+    const deviceFilter = targetMic?.deviceId ? { deviceId: { ideal: targetMic.deviceId } } : {};
+    const attempts: Array<MediaTrackConstraints | boolean> = [
+      { ...AUDIO_CONSTRAINTS, ...deviceFilter },
+      {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        ...deviceFilter,
+      },
+      targetMic?.deviceId ? { deviceId: { ideal: targetMic.deviceId } } : true,
+      true,
+    ];
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: false,
-      audio: audioConstraints,
-    });
+    let stream: MediaStream | null = null;
+    let lastError: unknown = null;
+    let releasedPrev = false;
 
-    const [track] = stream.getAudioTracks();
+    for (const audioConstraint of attempts) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: false,
+          audio: audioConstraint,
+        });
+        break;
+      } catch (err) {
+        lastError = err;
+        const name = err instanceof DOMException ? err.name : '';
+        if (name === 'NotReadableError' && prevTrack && !releasedPrev) {
+          releasedPrev = true;
+          try {
+            prevTrack.stop();
+          } catch {
+            // Ignore
+          }
+          if (this.audioTrack === prevTrack) {
+            this.audioTrack = null;
+          }
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: false,
+              audio: audioConstraint,
+            });
+            break;
+          } catch (retryErr) {
+            lastError = retryErr;
+          }
+        }
+        if (name === 'NotAllowedError' || name === 'SecurityError') {
+          break;
+        }
+      }
+    }
+
+    const [track] = stream?.getAudioTracks() ?? [];
     if (!track) {
-      throw new Error('Nenhum microfone ativo encontrado.');
+      throw lastError instanceof Error
+        ? lastError
+        : new Error('Nenhum microfone ativo encontrado.');
+    }
+
+    if (prevTrack && prevTrack !== track && !releasedPrev) {
+      try {
+        prevTrack.stop();
+      } catch {
+        // Ignore stop errors
+      }
     }
 
     this.audioTrack = track;
@@ -238,6 +321,13 @@ export class LocalMediaManager {
     if (this.activeMicId) {
       saveDevicePreference('mic', this.unit, this.activeMicId, track.label || 'Microfone');
     }
+
+    track.addEventListener('ended', () => {
+      if (!this.destroyed && !this.suspended && this.audioTrack === track) {
+        this.audioTrack = null;
+        this.callbacks.onAudioTrackEnded?.();
+      }
+    });
 
     await this.refreshDeviceList();
     return track;
@@ -255,6 +345,8 @@ export class LocalMediaManager {
   }
 
   suspendForSleep(): void {
+    this.suspended = true;
+    this.cameraRecoveryAttempts = 0;
     if (this.recoveryTimer !== null) {
       window.clearTimeout(this.recoveryTimer);
       this.recoveryTimer = null;
@@ -273,6 +365,8 @@ export class LocalMediaManager {
 
   destroy(): void {
     this.destroyed = true;
+    this.suspended = true;
+    this.cameraRecoveryAttempts = 0;
 
     if (this.deviceChangeTimer !== null) {
       window.clearTimeout(this.deviceChangeTimer);
@@ -283,8 +377,9 @@ export class LocalMediaManager {
       this.recoveryTimer = null;
     }
 
-    if (navigator.mediaDevices?.removeEventListener) {
+    if (this.deviceChangeRegistered && navigator.mediaDevices?.removeEventListener) {
       navigator.mediaDevices.removeEventListener('devicechange', this.handleDeviceChangeBound);
+      this.deviceChangeRegistered = false;
     }
 
     this.stopCanvasLoop();
@@ -301,7 +396,7 @@ export class LocalMediaManager {
   }
 
   private async handleDeviceChange(): Promise<void> {
-    if (this.destroyed) {
+    if (this.destroyed || this.suspended) {
       return;
     }
 
@@ -332,6 +427,7 @@ export class LocalMediaManager {
     deviceId?: string,
     notifyChange = false,
     allowFallbackToAny = true,
+    keepExistingOnFailure = false,
   ): Promise<MediaStreamTrack> {
     if (!window.isSecureContext) {
       const reason =
@@ -381,6 +477,14 @@ export class LocalMediaManager {
       }
     }
 
+    const canReleaseExistingSameCamera = Boolean(
+      deviceId &&
+        deviceId === this.activeCameraId &&
+        this.videoTrack &&
+        this.videoTrack.readyState === 'live' &&
+        !this.isSimulatedCamera,
+    );
+    let releasedExisting = false;
     let stream: MediaStream | null = null;
     let lastError: unknown = null;
 
@@ -395,6 +499,31 @@ export class LocalMediaManager {
         lastError = err;
         console.warn('[SAEA Portal Media] Tentativa de câmera falhou:', videoConstraint, err);
         const name = err instanceof DOMException ? err.name : '';
+        if (
+          name === 'NotReadableError' &&
+          canReleaseExistingSameCamera &&
+          !releasedExisting &&
+          typeof videoConstraint === 'object' &&
+          'deviceId' in videoConstraint
+        ) {
+          releasedExisting = true;
+          try {
+            this.videoTrack?.stop();
+          } catch {
+            // Ignore
+          }
+          this.videoTrack = null;
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: videoConstraint,
+              audio: false,
+            });
+            break;
+          } catch (retryErr) {
+            lastError = retryErr;
+            console.warn('[SAEA Portal Media] Retentativa após liberar câmera falhou:', retryErr);
+          }
+        }
         if (name === 'NotAllowedError' || name === 'SecurityError') {
           break;
         }
@@ -402,6 +531,14 @@ export class LocalMediaManager {
     }
 
     if (!stream || stream.getVideoTracks().length === 0) {
+      if (
+        keepExistingOnFailure &&
+        this.videoTrack &&
+        this.videoTrack.readyState === 'live' &&
+        !this.isSimulatedCamera
+      ) {
+        return this.videoTrack;
+      }
       const reason = this.describeMediaError(lastError);
       this.lastMediaError = reason;
       this.callbacks.onNotice?.(reason);
@@ -414,6 +551,7 @@ export class LocalMediaManager {
     }
 
     this.lastMediaError = null;
+    this.cameraRecoveryAttempts = 0;
     this.stopCanvasLoop();
     const [newTrack] = stream.getVideoTracks();
     this.replaceActiveVideoTrack(newTrack, false);
@@ -424,7 +562,7 @@ export class LocalMediaManager {
     this.isSimulatedCamera = false;
 
     newTrack.addEventListener('ended', () => {
-      if (!this.destroyed && this.videoTrack === newTrack) {
+      if (!this.destroyed && !this.suspended && this.videoTrack === newTrack) {
         this.callbacks.onNotice?.('Câmera desconectada; tentando recuperar sinal...');
         this.scheduleCameraRecovery();
       }
@@ -440,18 +578,33 @@ export class LocalMediaManager {
   }
 
   private scheduleCameraRecovery(): void {
-    if (this.destroyed || this.recoveryTimer !== null) {
+    if (this.destroyed || this.suspended || this.recoveryTimer !== null) {
       return;
     }
+    const delays = [2000, 4000, 8000, 15_000, 30_000];
+    const delayMs = delays[Math.min(this.cameraRecoveryAttempts, delays.length - 1)];
+
     this.recoveryTimer = window.setTimeout(async () => {
       this.recoveryTimer = null;
-      if (this.destroyed) {
+      if (this.destroyed || this.suspended) {
         return;
       }
       await this.refreshDeviceList();
       const preferred = pickPreferredCamera(this.cameras, this.unit, this.cameraQuery);
       await this.acquireCameraTrack(preferred?.deviceId, true);
-    }, 2000);
+
+      if (
+        this.isSimulatedCamera &&
+        !this.demoCamera &&
+        !this.destroyed &&
+        !this.suspended &&
+        !this.lastMediaError?.includes('NotAllowedError') &&
+        !this.lastMediaError?.includes('SecurityError')
+      ) {
+        this.cameraRecoveryAttempts += 1;
+        this.scheduleCameraRecovery();
+      }
+    }, delayMs);
   }
 
   private replaceActiveVideoTrack(nextTrack: MediaStreamTrack, stopOnlyIfDifferent = true): void {

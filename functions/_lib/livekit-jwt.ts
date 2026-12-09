@@ -29,7 +29,7 @@ export async function signLiveKitToken(params: LiveKitTokenParams): Promise<{
   token: string;
   expiresAt: number;
 }> {
-  const ttlSeconds = params.ttlSeconds ?? 2 * 3600;
+  const ttlSeconds = params.ttlSeconds ?? 15 * 60;
   const now = Math.floor(Date.now() / 1000);
   const expiresAt = now + ttlSeconds;
 
@@ -52,6 +52,7 @@ export async function signLiveKitToken(params: LiveKitTokenParams): Promise<{
       canPublish: true,
       canSubscribe: true,
       canPublishData: true,
+      canUpdateOwnMetadata: false,
     },
   };
 

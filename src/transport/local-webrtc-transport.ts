@@ -6,6 +6,7 @@ import type {
   PortalSignal,
   RemotePeerFeed,
 } from '../types/portal';
+import { sanitizeIncomingSignal } from './signal-sanitizer';
 import type {
   PortalTransport,
   TransportConnectInput,
@@ -71,6 +72,7 @@ interface PeerSession {
   ignoreOffer: boolean;
   lastSeenAt: number;
   connectionState: RTCPeerConnectionState;
+  iceRestartTimer: number | null;
 }
 
 export class LocalWebRtcTransport implements PortalTransport {
@@ -221,6 +223,11 @@ export class LocalWebRtcTransport implements PortalTransport {
     this.currentPreset = preset;
 
     if (!track) {
+      for (const session of this.peers.values()) {
+        if (session.videoSender) {
+          await session.videoSender.replaceTrack(null);
+        }
+      }
       return;
     }
 
@@ -476,7 +483,15 @@ export class LocalWebRtcTransport implements PortalTransport {
     }
 
     if (msg.type === 'portal-signal') {
-      this.events.onSignal?.(msg.signal);
+      const peerUnit = this.peers.get(msg.fromId)?.unit;
+      const peerName = this.peers.get(msg.fromId)?.name;
+      const clean = sanitizeIncomingSignal(
+        msg.signal,
+        peerUnit ? { unit: peerUnit, name: peerName } : undefined,
+      );
+      if (clean) {
+        this.events.onSignal?.(clean);
+      }
       return;
     }
 
@@ -566,6 +581,7 @@ export class LocalWebRtcTransport implements PortalTransport {
       ignoreOffer: false,
       lastSeenAt: Date.now(),
       connectionState: pc.connectionState,
+      iceRestartTimer: null,
     };
 
     this.peers.set(remoteId, session);
@@ -643,8 +659,34 @@ export class LocalWebRtcTransport implements PortalTransport {
 
     pc.onconnectionstatechange = () => {
       session.connectionState = pc.connectionState;
-      if (pc.connectionState === 'connected' && session.videoSender && this.currentPreset) {
-        void this.applyVideoEncoding(session.videoSender, this.currentPreset);
+      if (pc.connectionState === 'connected') {
+        if (session.iceRestartTimer !== null) {
+          window.clearTimeout(session.iceRestartTimer);
+          session.iceRestartTimer = null;
+        }
+        if (session.videoSender && this.currentPreset) {
+          void this.applyVideoEncoding(session.videoSender, this.currentPreset);
+        }
+      } else if (pc.connectionState === 'failed' && !this.disconnected) {
+        try {
+          pc.restartIce();
+        } catch {
+          // Ignore
+        }
+        if (session.iceRestartTimer === null) {
+          session.iceRestartTimer = window.setTimeout(() => {
+            session.iceRestartTimer = null;
+            if (
+              !this.disconnected &&
+              this.peers.get(remoteId) === session &&
+              (session.pc.connectionState === 'failed' ||
+                session.pc.connectionState === 'disconnected')
+            ) {
+              this.closePeer(remoteId);
+              this.emitPeers();
+            }
+          }, 6000);
+        }
       }
       this.emitPeers();
     };
@@ -673,6 +715,10 @@ export class LocalWebRtcTransport implements PortalTransport {
     const session = this.peers.get(peerId);
     if (!session) {
       return;
+    }
+    if (session.iceRestartTimer !== null) {
+      window.clearTimeout(session.iceRestartTimer);
+      session.iceRestartTimer = null;
     }
     try {
       session.pc.onnegotiationneeded = null;

@@ -1,4 +1,12 @@
-import { sanitizeSlug, type PortalEnv, type QualityPresetId } from './env';
+import {
+  isValidDeviceId,
+  normalizeActiveHours,
+  sanitizeSlug,
+  sanitizeText,
+  type PortalEnv,
+  type QualityPresetId,
+} from './env';
+import { constantTimeSecretEqual } from './http';
 
 export interface StoredUnit {
   id: string;
@@ -32,6 +40,7 @@ export interface PairingRecord {
   deviceId: string;
   createdAt: number;
   status: 'pending' | 'approved';
+  claimSecretHash?: string;
   unitId?: string;
   deviceToken?: string;
 }
@@ -158,16 +167,57 @@ export async function saveUnitsToKv(env: PortalEnv, units: StoredUnit[]): Promis
   if (!env.PORTAL_KV) {
     throw new Error('PORTAL_KV não configurado.');
   }
-  const clean = units
-    .filter((u) => u && typeof u.name === 'string' && u.name.trim())
-    .map((u) => ({
-      id: sanitizeSlug(u.id || u.name, 48, 'unidade'),
-      name: u.name.trim().slice(0, 64),
-      location: u.location?.trim().slice(0, 48) || undefined,
-      lat: typeof u.lat === 'number' && Number.isFinite(u.lat) ? u.lat : undefined,
-      lon: typeof u.lon === 'number' && Number.isFinite(u.lon) ? u.lon : undefined,
-      timezone: u.timezone?.trim().slice(0, 48) || undefined,
-    }));
+  const seenIds = new Set<string>();
+  const clean: StoredUnit[] = [];
+
+  for (const u of units) {
+    if (!u || typeof u.name !== 'string') {
+      continue;
+    }
+    const cleanName = sanitizeText(u.name, 64);
+    if (!cleanName) {
+      continue;
+    }
+    const id = sanitizeSlug(u.id || cleanName, 48, 'unidade');
+    if (seenIds.has(id)) {
+      continue;
+    }
+    seenIds.add(id);
+
+    const cleanLocation = sanitizeText(u.location, 48) || undefined;
+    const lat =
+      typeof u.lat === 'number' && Number.isFinite(u.lat) && u.lat >= -90 && u.lat <= 90
+        ? u.lat
+        : undefined;
+    const lon =
+      typeof u.lon === 'number' && Number.isFinite(u.lon) && u.lon >= -180 && u.lon <= 180
+        ? u.lon
+        : undefined;
+
+    let timezone: string | undefined;
+    const rawTz = sanitizeText(u.timezone, 48);
+    if (rawTz) {
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: rawTz });
+        timezone = rawTz;
+      } catch {
+        timezone = undefined;
+      }
+    }
+
+    clean.push({
+      id,
+      name: cleanName,
+      location: cleanLocation,
+      lat,
+      lon,
+      timezone,
+    });
+
+    if (clean.length >= 200) {
+      break;
+    }
+  }
 
   await env.PORTAL_KV.put(UNITS_KEY, JSON.stringify(clean));
 }
@@ -176,7 +226,7 @@ export async function getDeviceFromKv(
   env: PortalEnv,
   deviceId: string,
 ): Promise<StoredDevice | null> {
-  if (!env.PORTAL_KV || !deviceId) {
+  if (!env.PORTAL_KV || !isValidDeviceId(deviceId)) {
     return null;
   }
   try {
@@ -186,27 +236,46 @@ export async function getDeviceFromKv(
   }
 }
 
+export type DeviceAuthResult =
+  | { status: 'ok'; device: StoredDevice }
+  | { status: 'unauthorized' }
+  | { status: 'kv_error' };
+
+export async function verifyDeviceCredentialsDetailed(
+  env: PortalEnv,
+  deviceId: string | null,
+  deviceToken: string | null,
+): Promise<DeviceAuthResult> {
+  const cleanId = deviceId?.trim() ?? '';
+  const cleanToken = deviceToken?.trim() ?? '';
+  if (!cleanId || !cleanToken || !isValidDeviceId(cleanId) || cleanToken.length > 256) {
+    return { status: 'unauthorized' };
+  }
+  if (!env.PORTAL_KV) {
+    return { status: 'kv_error' };
+  }
+  let device: StoredDevice | null;
+  try {
+    device = await env.PORTAL_KV.get<StoredDevice>(`device:${cleanId}`, 'json');
+  } catch {
+    return { status: 'kv_error' };
+  }
+  if (!device || device.revoked) {
+    return { status: 'unauthorized' };
+  }
+  const hash = await sha256Hex(cleanToken);
+  return (await constantTimeSecretEqual(hash, device.tokenHash))
+    ? { status: 'ok', device }
+    : { status: 'unauthorized' };
+}
+
 export async function verifyDeviceCredentials(
   env: PortalEnv,
   deviceId: string | null,
   deviceToken: string | null,
 ): Promise<StoredDevice | null> {
-  if (!env.PORTAL_KV || !deviceId?.trim() || !deviceToken?.trim()) {
-    return null;
-  }
-  const device = await getDeviceFromKv(env, deviceId.trim());
-  if (!device || device.revoked) {
-    return null;
-  }
-  const hash = await sha256Hex(deviceToken.trim());
-  if (hash.length !== device.tokenHash.length) {
-    return null;
-  }
-  let diff = 0;
-  for (let i = 0; i < hash.length; i += 1) {
-    diff |= hash.charCodeAt(i) ^ device.tokenHash.charCodeAt(i);
-  }
-  return diff === 0 ? device : null;
+  const result = await verifyDeviceCredentialsDetailed(env, deviceId, deviceToken);
+  return result.status === 'ok' ? result.device : null;
 }
 
 export async function listDevicesFromKv(env: PortalEnv): Promise<StoredDevice[]> {
@@ -226,6 +295,9 @@ export async function saveDeviceToKv(
   if (!env.PORTAL_KV) {
     throw new Error('PORTAL_KV não configurado.');
   }
+  if (!isValidDeviceId(device.deviceId)) {
+    throw new Error('deviceId inválido.');
+  }
   await env.PORTAL_KV.put(`device:${device.deviceId}`, JSON.stringify(device));
   if (options?.skipIndexUpdate) {
     return;
@@ -240,6 +312,9 @@ export async function saveDeviceToKv(
 export async function deleteDeviceFromKv(env: PortalEnv, deviceId: string): Promise<void> {
   if (!env.PORTAL_KV) {
     throw new Error('PORTAL_KV não configurado.');
+  }
+  if (!isValidDeviceId(deviceId)) {
+    throw new Error('deviceId inválido.');
   }
   await env.PORTAL_KV.delete(`device:${deviceId}`);
   const ids = (await env.PORTAL_KV.get<string[]>(DEVICES_INDEX_KEY, 'json')) ?? [];
@@ -268,19 +343,8 @@ function normalizeAmbientProfile(v: unknown): AmbientProfileMode {
   return DEFAULT_TRAFFIC_SETTINGS.ambientProfile;
 }
 
-function normalizeActiveHours(v: unknown): string {
-  if (typeof v !== 'string') {
-    return '';
-  }
-  const trimmed = v.trim().slice(0, 16);
-  return /^\d{2}:\d{2}-\d{2}:\d{2}$/.test(trimmed) ? trimmed : '';
-}
-
 function normalizeDailyNotice(v: unknown): string {
-  if (typeof v !== 'string') {
-    return '';
-  }
-  return v.trim().replace(/\s+/g, ' ').slice(0, 140);
+  return sanitizeText(v, 140);
 }
 
 function normalizeMicPolicy(v: unknown): MicPolicyMode {
@@ -496,9 +560,9 @@ export async function recordDeviceTrafficTelemetry(
   if (!env.PORTAL_KV || !deviceId) {
     return;
   }
-  const safeRx = Math.max(0, Math.min(5_000_000_000, Math.round(rxBytes || 0)));
-  const safeTx = Math.max(0, Math.min(5_000_000_000, Math.round(txBytes || 0)));
-  const safeSec = Math.max(0, Math.min(3600, Math.round(activeSeconds || 0)));
+  const safeRx = Math.max(0, Math.min(1_000_000_000, Math.round(rxBytes || 0)));
+  const safeTx = Math.max(0, Math.min(1_000_000_000, Math.round(txBytes || 0)));
+  const safeSec = Math.max(0, Math.min(1800, Math.round(activeSeconds || 0)));
 
   if (safeRx === 0 && safeTx === 0 && safeSec === 0) {
     return;
@@ -524,21 +588,16 @@ export async function recordDeviceTrafficTelemetry(
   });
 }
 
-export function verifyAdminRequest(request: Request, env: PortalEnv): boolean {
-  const expected = env.PORTAL_ADMIN_KEY?.trim() || env.PORTAL_ACCESS_KEY?.trim();
-  if (!expected) {
-    return true;
+export function resolveAllowedRoomForDevice(device: StoredDevice): string {
+  if (device.channel && device.channel.trim()) {
+    return `portal-${sanitizeSlug(device.channel, 64, 'rede-saea')}`;
   }
-  const provided =
-    request.headers.get('X-Admin-Key')?.trim() ||
-    request.headers.get('X-Portal-Key')?.trim() ||
-    '';
-  if (!provided || provided.length !== expected.length) {
-    return false;
+  if (device.mode === 'mirror' && device.peerUnitId) {
+    const pair = [
+      sanitizeSlug(device.unitId, 40, 'unidade-a'),
+      sanitizeSlug(device.peerUnitId, 40, 'unidade-b'),
+    ].sort();
+    return `portal-${pair[0]}--${pair[1]}`;
   }
-  let diff = 0;
-  for (let i = 0; i < provided.length; i += 1) {
-    diff |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
-  }
-  return diff === 0;
+  return 'portal-rede-saea';
 }

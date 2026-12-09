@@ -7,6 +7,7 @@ import type {
   PortalSignal,
   RemotePeerFeed,
 } from '../types/portal';
+import { sanitizeIncomingSignal } from './signal-sanitizer';
 import type {
   PortalTransport,
   TransportConnectInput,
@@ -24,6 +25,7 @@ interface SfuPeerAnnounce {
   unitId: string;
   unitName: string;
   sessionId: string;
+  audioActive?: boolean;
   tracks: PublishedTrackDescriptor[];
 }
 
@@ -71,7 +73,12 @@ class BroadcastChannelSfuBridge implements SfuSignalingBridge {
         return;
       }
       if (event.data.type === 'portal-signal') {
-        handlers.onPortalSignal(event.data.signal);
+        const clean = sanitizeIncomingSignal(event.data.signal, {
+          unit: event.data.unitId,
+        });
+        if (clean) {
+          handlers.onPortalSignal(clean);
+        }
       } else {
         handlers.onPeerAnnounce(event.data);
       }
@@ -165,7 +172,12 @@ class WebSocketSfuBridge implements SfuSignalingBridge {
             return;
           }
           if (parsed.type === 'portal-signal') {
-            this.handlers?.onPortalSignal(parsed.signal);
+            const clean = sanitizeIncomingSignal(parsed.signal, {
+              unit: parsed.unitId,
+            });
+            if (clean) {
+              this.handlers?.onPortalSignal(clean);
+            }
           } else {
             this.handlers?.onPeerAnnounce(parsed);
           }
@@ -231,6 +243,7 @@ interface RemoteSfuPeer {
   stream: MediaStream;
   videoTrack: MediaStreamTrack | null;
   audioTrack: MediaStreamTrack | null;
+  audioMuted: boolean;
   lastSeenAt: number;
 }
 
@@ -255,6 +268,7 @@ export class CloudflareSfuTransport implements PortalTransport {
   private localAudioTrackName = '';
   private announceTimer: number | null = null;
   private pruneTimer: number | null = null;
+  private negotiationChain: Promise<void> = Promise.resolve();
   private disconnected = false;
 
   constructor(
@@ -280,10 +294,9 @@ export class CloudflareSfuTransport implements PortalTransport {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(input.config.accessKey ? { 'X-Portal-Key': input.config.accessKey } : {}),
+        ...this.buildAuthHeaders(input.config),
       },
       body: JSON.stringify({
-        accessKey: input.config.accessKey,
         correlationId: `${input.roomName}-${input.config.unit}`,
       }),
     });
@@ -317,11 +330,17 @@ export class CloudflareSfuTransport implements PortalTransport {
         return;
       }
       if (event.track.kind === 'video') {
+        if (owner.videoTrack && owner.videoTrack !== event.track) {
+          owner.stream.removeTrack(owner.videoTrack);
+        }
         owner.videoTrack = event.track;
         if (!owner.stream.getTracks().includes(event.track)) {
           owner.stream.addTrack(event.track);
         }
       } else if (event.track.kind === 'audio') {
+        if (owner.audioTrack && owner.audioTrack !== event.track) {
+          owner.stream.removeTrack(owner.audioTrack);
+        }
         owner.audioTrack = event.track;
         if (!owner.stream.getTracks().includes(event.track)) {
           owner.stream.addTrack(event.track);
@@ -333,7 +352,12 @@ export class CloudflareSfuTransport implements PortalTransport {
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
         this.events.onStatusChange('connected', 'Conectado ao Cloudflare SFU');
-      } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+      } else if (pc.connectionState === 'failed') {
+        if (!this.disconnected) {
+          this.events.onStatusChange('reconnecting', 'Reconectando ao Cloudflare SFU...');
+          this.events.onError('Conexão WebRTC com o Cloudflare SFU falhou.');
+        }
+      } else if (pc.connectionState === 'disconnected') {
         if (!this.disconnected) {
           this.events.onStatusChange('reconnecting', 'Reconectando ao Cloudflare SFU...');
         }
@@ -428,11 +452,57 @@ export class CloudflareSfuTransport implements PortalTransport {
     track: MediaStreamTrack | null,
     preset: QualityPreset,
   ): Promise<void> {
-    if (!this.videoTransceiver || !track) {
+    if (!this.pc || !this.sessionId) {
       return;
     }
-    await this.videoTransceiver.sender.replaceTrack(track);
-    await this.applySenderParams(this.videoTransceiver.sender, preset);
+
+    if (this.videoTransceiver) {
+      await this.videoTransceiver.sender.replaceTrack(track);
+      if (track) {
+        await this.applySenderParams(this.videoTransceiver.sender, preset);
+      }
+      return;
+    }
+
+    if (!track) {
+      return;
+    }
+
+    await this.enqueueNegotiation(async () => {
+      if (this.disconnected || !this.pc || !this.sessionId) {
+        return;
+      }
+      if (this.videoTransceiver) {
+        await this.videoTransceiver.sender.replaceTrack(track);
+        await this.applySenderParams(this.videoTransceiver.sender, preset);
+        return;
+      }
+      this.videoTransceiver = this.pc.addTransceiver(track, { direction: 'sendonly' });
+      await this.applySenderParams(this.videoTransceiver.sender, preset);
+
+      const offer = await this.pc.createOffer();
+      await this.pc.setLocalDescription(offer);
+
+      if (!this.videoTransceiver.mid) {
+        return;
+      }
+
+      const response = await this.callTracksApi({
+        sessionDescription: { type: offer.type, sdp: offer.sdp },
+        tracks: [
+          {
+            location: 'local',
+            mid: this.videoTransceiver.mid,
+            trackName: this.localVideoTrackName,
+          },
+        ],
+      });
+
+      if (response.sessionDescription) {
+        await this.pc.setRemoteDescription(response.sessionDescription);
+      }
+      this.sendLocalAnnounce();
+    });
   }
 
   async setAudioTrack(track: MediaStreamTrack | null): Promise<void> {
@@ -442,6 +512,7 @@ export class CloudflareSfuTransport implements PortalTransport {
 
     if (this.audioTransceiver) {
       await this.audioTransceiver.sender.replaceTrack(track);
+      this.sendLocalAnnounce();
       return;
     }
 
@@ -449,25 +520,36 @@ export class CloudflareSfuTransport implements PortalTransport {
       return;
     }
 
-    this.audioTransceiver = this.pc.addTransceiver(track, { direction: 'sendonly' });
-    const offer = await this.pc.createOffer();
-    await this.pc.setLocalDescription(offer);
+    await this.enqueueNegotiation(async () => {
+      if (this.disconnected || !this.pc || !this.sessionId) {
+        return;
+      }
+      if (this.audioTransceiver) {
+        await this.audioTransceiver.sender.replaceTrack(track);
+        this.sendLocalAnnounce();
+        return;
+      }
 
-    const response = await this.callTracksApi({
-      sessionDescription: { type: offer.type, sdp: offer.sdp },
-      tracks: [
-        {
-          location: 'local',
-          mid: this.audioTransceiver.mid,
-          trackName: this.localAudioTrackName,
-        },
-      ],
+      this.audioTransceiver = this.pc.addTransceiver(track, { direction: 'sendonly' });
+      const offer = await this.pc.createOffer();
+      await this.pc.setLocalDescription(offer);
+
+      const response = await this.callTracksApi({
+        sessionDescription: { type: offer.type, sdp: offer.sdp },
+        tracks: [
+          {
+            location: 'local',
+            mid: this.audioTransceiver.mid,
+            trackName: this.localAudioTrackName,
+          },
+        ],
+      });
+
+      if (response.sessionDescription) {
+        await this.pc.setRemoteDescription(response.sessionDescription);
+      }
+      this.sendLocalAnnounce();
     });
-
-    if (response.sessionDescription) {
-      await this.pc.setRemoteDescription(response.sessionDescription);
-    }
-    this.sendLocalAnnounce();
   }
 
   async sendSignal(signal: PortalSignal): Promise<void> {
@@ -505,7 +587,7 @@ export class CloudflareSfuTransport implements PortalTransport {
         audioTrack: peer.audioTrack,
         hasVideo: Boolean(peer.videoTrack),
         hasAudio: Boolean(peer.audioTrack),
-        audioMuted: !peer.audioTrack,
+        audioMuted: !peer.audioTrack || peer.audioMuted,
         connectionQuality: peer.videoTrack ? 'excellent' : 'unknown',
         lastSeenAt: peer.lastSeenAt,
       });
@@ -518,14 +600,16 @@ export class CloudflareSfuTransport implements PortalTransport {
     audioTrack: MediaStreamTrack | null,
     preset: QualityPreset,
   ): Promise<void> {
-    if (!this.pc || !videoTrack) {
+    if (!this.pc || (!videoTrack && !audioTrack)) {
       return;
     }
 
-    this.videoTransceiver = this.pc.addTransceiver(videoTrack, {
-      direction: 'sendonly',
-    });
-    await this.applySenderParams(this.videoTransceiver.sender, preset);
+    if (videoTrack) {
+      this.videoTransceiver = this.pc.addTransceiver(videoTrack, {
+        direction: 'sendonly',
+      });
+      await this.applySenderParams(this.videoTransceiver.sender, preset);
+    }
 
     const tracksToPublish: Array<Record<string, unknown>> = [];
 
@@ -538,7 +622,7 @@ export class CloudflareSfuTransport implements PortalTransport {
     const offer = await this.pc.createOffer();
     await this.pc.setLocalDescription(offer);
 
-    if (this.videoTransceiver.mid) {
+    if (this.videoTransceiver?.mid) {
       tracksToPublish.push({
         location: 'local',
         mid: this.videoTransceiver.mid,
@@ -551,6 +635,10 @@ export class CloudflareSfuTransport implements PortalTransport {
         mid: this.audioTransceiver.mid,
         trackName: this.localAudioTrackName,
       });
+    }
+
+    if (tracksToPublish.length === 0) {
+      return;
     }
 
     const result = await this.callTracksApi({
@@ -567,9 +655,10 @@ export class CloudflareSfuTransport implements PortalTransport {
     if (!this.bridge || !this.config || !this.sessionId) {
       return;
     }
-    const tracks: PublishedTrackDescriptor[] = [
-      { kind: 'video', trackName: this.localVideoTrackName },
-    ];
+    const tracks: PublishedTrackDescriptor[] = [];
+    if (this.videoTransceiver) {
+      tracks.push({ kind: 'video', trackName: this.localVideoTrackName });
+    }
     if (this.audioTransceiver) {
       tracks.push({ kind: 'audio', trackName: this.localAudioTrackName });
     }
@@ -579,8 +668,18 @@ export class CloudflareSfuTransport implements PortalTransport {
       unitId: this.config.unit,
       unitName: this.config.unitName,
       sessionId: this.sessionId,
+      audioActive: Boolean(this.audioTransceiver?.sender.track),
       tracks,
     });
+  }
+
+  private enqueueNegotiation<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.negotiationChain.then(task);
+    this.negotiationChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private async handlePeerAnnounce(announce: SfuPeerAnnounce): Promise<void> {
@@ -596,7 +695,13 @@ export class CloudflareSfuTransport implements PortalTransport {
       return;
     }
 
+    const nextAudioMuted =
+      announce.audioActive === undefined
+        ? !announce.tracks.some((t) => t.kind === 'audio')
+        : !announce.audioActive;
+
     let peer = this.remotePeers.get(announce.unitId);
+    let audioMutedChanged = false;
     if (!peer || peer.sessionId !== announce.sessionId) {
       peer = {
         unitId: announce.unitId,
@@ -606,72 +711,118 @@ export class CloudflareSfuTransport implements PortalTransport {
         stream: new MediaStream(),
         videoTrack: null,
         audioTrack: null,
+        audioMuted: nextAudioMuted,
         lastSeenAt: Date.now(),
       };
       this.remotePeers.set(announce.unitId, peer);
+      audioMutedChanged = true;
+    } else if (peer.audioMuted !== nextAudioMuted) {
+      peer.audioMuted = nextAudioMuted;
+      audioMutedChanged = true;
     }
     peer.lastSeenAt = Date.now();
 
-    const missingTracks = announce.tracks.filter(
+    const hasMissing = announce.tracks.some(
       (t) => !peer!.subscribedTrackNames.has(t.trackName),
     );
-    if (missingTracks.length === 0 || !this.pc) {
+    if (!hasMissing || !this.pc) {
+      if (audioMutedChanged) {
+        this.emitPeers();
+      }
       return;
     }
 
-    for (const item of missingTracks) {
-      peer.subscribedTrackNames.add(item.trackName);
-    }
-
-    const pullResp = await this.callTracksApi({
-      tracks: missingTracks.map((item) => ({
-        location: 'remote',
-        sessionId: announce.sessionId,
-        trackName: item.trackName,
-      })),
-    });
-
-    if (Array.isArray(pullResp.tracks)) {
-      for (const returned of pullResp.tracks) {
-        if (returned.mid) {
-          this.midOwner.set(returned.mid, peer);
-        }
+    await this.enqueueNegotiation(async () => {
+      if (this.disconnected || !this.pc || !peer) {
+        return;
       }
-    }
+      const missingTracks = announce.tracks.filter(
+        (t) => !peer!.subscribedTrackNames.has(t.trackName),
+      );
+      if (missingTracks.length === 0) {
+        return;
+      }
 
-    if (pullResp.requiresImmediateRenegotiation && pullResp.sessionDescription) {
-      await this.pc.setRemoteDescription(pullResp.sessionDescription);
-      const answer = await this.pc.createAnswer();
-      await this.pc.setLocalDescription(answer);
+      for (const item of missingTracks) {
+        peer.subscribedTrackNames.add(item.trackName);
+      }
 
-      await fetch('/api/sfu/renegotiate', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(this.config?.accessKey ? { 'X-Portal-Key': this.config.accessKey } : {}),
-        },
-        body: JSON.stringify({
-          sessionId: this.sessionId,
-          accessKey: this.config?.accessKey,
-          sessionDescription: { type: answer.type, sdp: answer.sdp },
-        }),
-      });
-    }
+      try {
+        const pullResp = await this.callTracksApi({
+          tracks: missingTracks.map((item) => ({
+            location: 'remote',
+            sessionId: announce.sessionId,
+            trackName: item.trackName,
+          })),
+        });
 
-    this.emitPeers();
+        if (Array.isArray(pullResp.tracks)) {
+          for (const returned of pullResp.tracks) {
+            if (returned.mid) {
+              this.midOwner.set(returned.mid, peer);
+            }
+          }
+        }
+
+        if (pullResp.requiresImmediateRenegotiation && pullResp.sessionDescription) {
+          await this.pc.setRemoteDescription(pullResp.sessionDescription);
+          const answer = await this.pc.createAnswer();
+          await this.pc.setLocalDescription(answer);
+
+          await fetch('/api/sfu/renegotiate', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              ...this.buildAuthHeaders(this.config),
+            },
+            body: JSON.stringify({
+              sessionId: this.sessionId,
+              sessionDescription: { type: answer.type, sdp: answer.sdp },
+            }),
+          });
+        }
+
+        this.emitPeers();
+      } catch (err) {
+        for (const item of missingTracks) {
+          peer.subscribedTrackNames.delete(item.trackName);
+        }
+        console.warn('[SAEA Cloudflare SFU] Falha ao puxar trilhas do par:', err);
+      }
+    });
   }
 
-  private async callTracksApi(payload: Record<string, unknown>): Promise<CfSfuTrackResponse> {
+  private buildAuthHeaders(cfg: PortalConfig | null): Record<string, string> {
+    if (!cfg) {
+      return {};
+    }
+    return {
+      ...(cfg.accessKey ? { 'X-Portal-Key': cfg.accessKey } : {}),
+      ...(cfg.deviceId && cfg.deviceToken
+        ? {
+            'X-Device-Id': cfg.deviceId,
+            'X-Device-Token': cfg.deviceToken,
+          }
+        : {}),
+    };
+  }
+
+  private async callTracksApi(payload: {
+    sessionDescription?: { type: string; sdp?: string };
+    tracks?: Array<Record<string, unknown>>;
+  }): Promise<CfSfuTrackResponse> {
     const resp = await fetch('/api/sfu/tracks', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(this.config?.accessKey ? { 'X-Portal-Key': this.config.accessKey } : {}),
+        ...this.buildAuthHeaders(this.config),
       },
       body: JSON.stringify({
         sessionId: this.sessionId,
-        accessKey: this.config?.accessKey,
-        payload,
+        ...(payload.sessionDescription
+          ? { sessionDescription: payload.sessionDescription }
+          : {}),
+        ...(Array.isArray(payload.tracks) ? { tracks: payload.tracks } : {}),
       }),
     });
 

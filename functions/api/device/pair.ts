@@ -1,9 +1,11 @@
-import { type PortalEnv } from '../../_lib/env';
-import { jsonResponse } from '../../_lib/http';
+import { isValidDeviceId, type PortalEnv } from '../../_lib/env';
+import { constantTimeSecretEqual, jsonResponse } from '../../_lib/http';
 import {
   generatePairingCode,
+  generateRandomToken,
   getDeviceFromKv,
   normalizePairingCode,
+  sha256Hex,
   type PairingRecord,
 } from '../../_lib/kv-store';
 import { checkRateLimit, getClientIp } from '../../_lib/rate-limit';
@@ -41,12 +43,16 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
     code = generatePairingCode();
   }
 
-  const deviceId = `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const deviceId = `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const claimSecret = generateRandomToken('saea_claim');
+  const claimSecretHash = await sha256Hex(claimSecret);
+
   const record: PairingRecord = {
     code,
     deviceId,
     createdAt: Date.now(),
     status: 'pending',
+    claimSecretHash,
   };
 
   await env.PORTAL_KV.put(`pair:${code}`, JSON.stringify(record), {
@@ -56,6 +62,7 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
   return jsonResponse({
     code,
     deviceId,
+    claimSecret,
     expiresInSeconds: PAIRING_TTL_SEC,
   });
 };
@@ -70,17 +77,37 @@ export const onRequestGet: PagesFunction<PortalEnv> = async (context) => {
     );
   }
 
+  const rate = checkRateLimit(`pair-poll:${getClientIp(request)}`, 120, 60_000);
+  if (!rate.allowed) {
+    return jsonResponse(
+      { error: 'RATE_LIMITED', message: 'Muitas consultas de pareamento.' },
+      429,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+
   const url = new URL(request.url);
   const code = normalizePairingCode(url.searchParams.get('code') ?? '');
   const deviceId = url.searchParams.get('deviceId')?.trim() ?? '';
 
-  if (!code || !deviceId) {
-    return jsonResponse({ error: 'BAD_REQUEST', message: 'Código ou deviceId ausente.' }, 400);
+  if (!code || !isValidDeviceId(deviceId)) {
+    return jsonResponse({ error: 'BAD_REQUEST', message: 'Código ou deviceId inválido.' }, 400);
   }
 
   const record = await env.PORTAL_KV.get<PairingRecord>(`pair:${code}`, 'json');
   if (!record || record.deviceId !== deviceId) {
     return jsonResponse({ status: 'expired' }, 404);
+  }
+
+  if (record.claimSecretHash) {
+    const providedSecret = request.headers.get('X-Pair-Secret')?.trim() ?? '';
+    if (!providedSecret) {
+      return jsonResponse({ status: 'expired' }, 404);
+    }
+    const providedHash = await sha256Hex(providedSecret);
+    if (!(await constantTimeSecretEqual(providedHash, record.claimSecretHash))) {
+      return jsonResponse({ status: 'expired' }, 404);
+    }
   }
 
   if (record.status !== 'approved' || !record.deviceToken) {

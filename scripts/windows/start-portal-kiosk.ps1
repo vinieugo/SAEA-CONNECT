@@ -113,9 +113,25 @@ function Write-KioskLog {
   }
 }
 
+function Assert-SafeBaseUrl {
+  param([string]$Url)
+  $parsed = [Uri]$Url
+  $isLocalHost = $parsed.Host -eq "localhost" -or $parsed.Host -eq "127.0.0.1"
+  if ($parsed.Scheme -ne "https" -and -not ($isLocalHost -and $parsed.Scheme -eq "http")) {
+    throw "BaseUrl insegura ('$Url'). Use HTTPS para enderecos remotos (HTTP permitido apenas em localhost/127.0.0.1)."
+  }
+}
+
+Assert-SafeBaseUrl -Url $BaseUrl
+
+if (-not [string]::IsNullOrWhiteSpace($AccessKey)) {
+  Write-Warning "[SAEA Portal] -AccessKey via linha de comando expoe a chave na URL/processo local. Prefira usar a URL fixa '/tela' com pareamento por dispositivo."
+}
+
 $browserExe = Resolve-BrowserExecutable -PreferredBrowser $Browser
 $isEdge = [System.IO.Path]::GetFileName($browserExe).ToLowerInvariant() -eq "msedge.exe"
 $portalUrl = Build-PortalUrl
+$safeLogUrl = $portalUrl -replace '([?&]key=)[^&]*', '$1[REDACTED]'
 
 $profileDir = Join-Path $env:LOCALAPPDATA "SAEA-Portal-Kiosk"
 if (-not (Test-Path -LiteralPath $profileDir)) {
@@ -137,13 +153,17 @@ $browserArgs.Add("--no-first-run")
 $browserArgs.Add("--no-default-browser-check")
 $browserArgs.Add("--disable-session-crashed-bubble")
 $browserArgs.Add("--disable-infobars")
+$browserArgs.Add("--disable-extensions")
+$browserArgs.Add("--disable-sync")
+$browserArgs.Add("--no-experiments")
+$browserArgs.Add("--disable-component-extensions-with-background-pages")
 $browserArgs.Add("--disable-background-timer-throttling")
 $browserArgs.Add("--disable-renderer-backgrounding")
 $browserArgs.Add("--disable-features=TranslateUI,CalculateNativeWinOcclusion")
 $browserArgs.Add("--user-data-dir=`"$profileDir`"")
 
 Write-Host "[SAEA Portal] Navegador: $browserExe"
-Write-Host "[SAEA Portal] URL: $portalUrl"
+Write-Host "[SAEA Portal] URL: $safeLogUrl"
 Write-KioskLog -LogFile $logFile -Message "[START] Browser=$browserExe Unit=$Unit Mode=$Mode Quality=$Quality"
 
 $lastDailyRestartDate = ""

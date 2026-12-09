@@ -102,6 +102,14 @@ export function storeSessionAccessKey(accessKey?: string): void {
   }
 }
 
+export function clearSessionAccessKey(): void {
+  try {
+    window.sessionStorage.removeItem(ACCESS_KEY_STORAGE_KEY);
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
 export function parsePortalRoute(loc: Location): RouteMatch {
   const pathname = (loc.pathname.replace(/\/+$/, '') || '/').toLowerCase();
 

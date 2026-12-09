@@ -7,47 +7,40 @@ import type { PortalTransport, TransportEvents } from './types';
 
 const FALLBACK_SERVER_CONFIG: ServerPublicConfig = {
   transport: 'local',
-  configuredTransport: 'auto',
-  livekitConfigured: false,
-  cloudflareSfuConfigured: false,
   defaultQuality: 'balanced',
   requiresAccessKey: false,
-  corsRestricted: false,
-  accessKeyEnabled: false,
   iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
   cfSignalingWsUrl: null,
+  fromFallback: true,
 };
 
 export async function fetchServerConfig(): Promise<ServerPublicConfig> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 3000);
+  const timer = window.setTimeout(() => controller.abort(), 8000);
 
   try {
     const response = await fetch('/api/config', {
       signal: controller.signal,
       headers: { Accept: 'application/json' },
+      cache: 'no-store',
     });
     if (!response.ok) {
-      return FALLBACK_SERVER_CONFIG;
+      return { ...FALLBACK_SERVER_CONFIG, fromFallback: true };
     }
     const parsed = (await response.json()) as Partial<ServerPublicConfig>;
     return {
       transport: parsed.transport ?? 'local',
-      configuredTransport: parsed.configuredTransport ?? 'auto',
-      livekitConfigured: Boolean(parsed.livekitConfigured),
-      cloudflareSfuConfigured: Boolean(parsed.cloudflareSfuConfigured),
       defaultQuality: parsed.defaultQuality ?? 'balanced',
       requiresAccessKey: Boolean(parsed.requiresAccessKey),
-      corsRestricted: Boolean(parsed.corsRestricted),
-      accessKeyEnabled: Boolean(parsed.accessKeyEnabled ?? parsed.requiresAccessKey),
       iceServers:
         Array.isArray(parsed.iceServers) && parsed.iceServers.length > 0
           ? parsed.iceServers
           : FALLBACK_SERVER_CONFIG.iceServers,
       cfSignalingWsUrl: parsed.cfSignalingWsUrl ?? null,
+      fromFallback: false,
     };
   } catch {
-    return FALLBACK_SERVER_CONFIG;
+    return { ...FALLBACK_SERVER_CONFIG, fromFallback: true };
   } finally {
     window.clearTimeout(timer);
   }

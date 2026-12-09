@@ -1,4 +1,11 @@
-import { sanitizeSlug, type PortalEnv, type QualityPresetId } from '../../_lib/env';
+import { adminAuthErrorResponse, authenticateAdminRequest } from '../../_lib/admin-auth';
+import {
+  normalizeActiveHours,
+  sanitizeSlug,
+  sanitizeText,
+  type PortalEnv,
+  type QualityPresetId,
+} from '../../_lib/env';
 import { jsonResponse, readJsonBody } from '../../_lib/http';
 import {
   generateRandomToken,
@@ -8,10 +15,10 @@ import {
   saveDeviceToKv,
   saveUnitsToKv,
   sha256Hex,
-  verifyAdminRequest,
   type PairingRecord,
   type StoredDevice,
 } from '../../_lib/kv-store';
+import { checkRateLimit, getClientIp } from '../../_lib/rate-limit';
 
 interface ApproveBody {
   code?: string;
@@ -29,9 +36,20 @@ interface ApproveBody {
 
 export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
   const { request, env } = context;
+  const ip = getClientIp(request);
 
-  if (!verifyAdminRequest(request, env)) {
-    return jsonResponse({ error: 'UNAUTHORIZED', message: 'Senha de administrador inválida.' }, 401);
+  const rate = checkRateLimit(`admin-pair-approve:${ip}`, 30, 60_000);
+  if (!rate.allowed) {
+    return jsonResponse(
+      { error: 'RATE_LIMITED', message: 'Muitas aprovações em sequência. Aguarde.' },
+      429,
+      { 'Retry-After': String(rate.retryAfterSec) },
+    );
+  }
+
+  const auth = await authenticateAdminRequest(request, env);
+  if (!auth.ok) {
+    return adminAuthErrorResponse(auth);
   }
 
   if (!env.PORTAL_KV) {
@@ -49,6 +67,22 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
     return jsonResponse(
       { error: 'CODE_NOT_FOUND', message: 'Código não encontrado ou expirado. Gere um novo código na tela.' },
       404,
+    );
+  }
+
+  if (record.status !== 'pending') {
+    return jsonResponse(
+      { error: 'ALREADY_APPROVED', message: 'Este código de pareamento já foi utilizado.' },
+      409,
+    );
+  }
+
+  const rawHours = typeof body.activeHours === 'string' ? body.activeHours.trim() : '';
+  const cleanHours = rawHours ? normalizeActiveHours(rawHours) : '';
+  if (rawHours && !cleanHours) {
+    return jsonResponse(
+      { error: 'BAD_REQUEST', message: 'Horário ativo inválido. Use o formato HH:MM-HH:MM.' },
+      400,
     );
   }
 
@@ -95,17 +129,18 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
   const rawToken = generateRandomToken('saea_dev');
   const tokenHash = await sha256Hex(rawToken);
   const now = Date.now();
+  const cleanLabel = sanitizeText(body.label, 64);
 
   const device: StoredDevice = {
     deviceId: record.deviceId,
-    label: body.label?.trim().slice(0, 64) || defaultLabel,
+    label: cleanLabel || defaultLabel,
     unitId,
     mode,
     peerUnitId: mode === 'mirror' && body.peerUnitId ? sanitizeSlug(body.peerUnitId, 48, '') : undefined,
     channel,
     rotateSeconds: Math.max(0, Math.min(1800, Number(body.rotateSeconds) || 0)),
     quality,
-    activeHours: body.activeHours?.trim() || undefined,
+    activeHours: cleanHours || undefined,
     pushToTalk: Boolean(body.pushToTalk),
     tokenHash,
     createdAt: now,
@@ -123,7 +158,7 @@ export const onRequestPost: PagesFunction<PortalEnv> = async (context) => {
     deviceToken: rawToken,
   };
   await env.PORTAL_KV.put(`pair:${code}`, JSON.stringify(approvedRecord), {
-    expirationTtl: 180,
+    expirationTtl: 90,
   });
 
   return jsonResponse({

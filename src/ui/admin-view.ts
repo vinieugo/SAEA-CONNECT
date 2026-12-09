@@ -15,6 +15,7 @@ import type {
   TrafficSettings,
 } from '../types/portal';
 import { ICONS, renderBrandLockup } from './icons';
+import { escapeHtml } from './html-escape';
 
 interface AdminDeviceSummary {
   deviceId: string;
@@ -89,7 +90,7 @@ const ADMIN_TABS: NavTabMeta[] = [
   },
 ];
 
-const ADMIN_SESSION_KEY = 'saea-admin-session-key';
+const LEGACY_ADMIN_SESSION_KEY = 'saea-admin-session-key';
 
 function getSaoPauloDateOffset(daysDelta = 0): string {
   const target = new Date(Date.now() + daysDelta * 86_400_000);
@@ -138,7 +139,7 @@ function emptyMetricsForDate(date: string): DailyTrafficMetrics {
 
 export class AdminView {
   private readonly host: HTMLElement;
-  private adminKey = '';
+  private adminConfigured = true;
   private units: SchoolUnit[] = [];
   private devices: AdminDeviceSummary[] = [];
   private traffic: TrafficSettings = { ...DEFAULT_TRAFFIC_SETTINGS };
@@ -157,6 +158,7 @@ export class AdminView {
   private lastSyncedAt = 0;
   private refreshTimer: number | null = null;
   private pendingPairCode: string | null = null;
+  private pendingPairConfirm: string | null = null;
   private qrPairBanner: { ok: boolean; text: string } | null = null;
 
   private contentEl: HTMLElement | null = null;
@@ -185,27 +187,44 @@ export class AdminView {
       // Ignore history/URL restriction
     }
 
+    // Remove qualquer senha antiga que tenha ficado salva em storage no navegador
     try {
-      this.adminKey =
-        window.localStorage.getItem(ADMIN_SESSION_KEY)?.trim() ??
-        window.sessionStorage.getItem(ADMIN_SESSION_KEY)?.trim() ??
-        '';
+      window.localStorage.removeItem(LEGACY_ADMIN_SESSION_KEY);
+      window.sessionStorage.removeItem(LEGACY_ADMIN_SESSION_KEY);
     } catch {
-      this.adminKey = '';
+      // Ignore
     }
 
-    if (this.adminKey) {
-      const ok = await this.loadDashboardData();
-      if (ok) {
-        this.renderConsole();
-        this.startAutoRefresh();
-        void this.processPendingQrPair();
-        return;
+    try {
+      const sessionResp = await fetch('/api/admin/session', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (sessionResp.ok) {
+        const sessionData = (await sessionResp.json()) as {
+          authenticated?: boolean;
+          configured?: boolean;
+        };
+        this.adminConfigured = sessionData.configured !== false;
+        if (sessionData.authenticated) {
+          const ok = await this.loadDashboardData();
+          if (ok) {
+            this.preparePendingQrConfirmation();
+            this.renderConsole();
+            this.startAutoRefresh();
+            return;
+          }
+        }
       }
-      this.adminKey = '';
+    } catch {
+      // Fallback to login screen
     }
 
-    this.renderLogin();
+    this.renderLogin(
+      this.adminConfigured
+        ? ''
+        : 'PORTAL_ADMIN_KEY não está configurada no servidor. Configure antes de acessar.',
+    );
   }
 
   destroy(): void {
@@ -250,12 +269,20 @@ export class AdminView {
     }
   }
 
+  private handleSessionExpired(): void {
+    this.destroy();
+    this.renderLogin('Sessão administrativa expirada. Faça login novamente.');
+  }
+
   private async loadDashboardData(): Promise<boolean> {
     try {
       const resp = await fetch('/api/admin/devices', {
-        headers: { 'X-Admin-Key': this.adminKey },
+        credentials: 'same-origin',
         cache: 'no-store',
       });
+      if (resp.status === 401) {
+        return false;
+      }
       if (!resp.ok) {
         return false;
       }
@@ -293,9 +320,13 @@ export class AdminView {
   private async loadMetricsForDate(date: string): Promise<void> {
     try {
       const resp = await fetch(`/api/admin/metrics?date=${encodeURIComponent(date)}`, {
-        headers: { 'X-Admin-Key': this.adminKey },
+        credentials: 'same-origin',
         cache: 'no-store',
       });
+      if (resp.status === 401) {
+        this.handleSessionExpired();
+        return;
+      }
       if (!resp.ok) {
         return;
       }
@@ -316,8 +347,9 @@ export class AdminView {
 
     const form = document.createElement('form');
     form.className = 'portal-modal-card';
+    const safePairCode = this.pendingPairCode ? escapeHtml(this.pendingPairCode) : '';
     const loginDescription = this.pendingPairCode
-      ? `Código <strong>${this.pendingPairCode}</strong> detectado via QR Code. Informe a senha de administrador para vincular automaticamente.`
+      ? `Código <strong>${safePairCode}</strong> detectado via QR Code. Informe a senha de administrador para revisar e vincular a tela.`
       : 'Informe sua senha de administrador para parear telas, acompanhar o tráfego por hora e gerenciar unidades.';
     form.innerHTML = `${renderBrandLockup({ variant: 'hero', subtitle: 'Console Administrativo' })}<p>${loginDescription}</p>`;
 
@@ -325,7 +357,7 @@ export class AdminView {
     input.type = 'password';
     input.className = 'portal-auth-input';
     input.placeholder = 'Senha de administrador';
-    input.autocomplete = 'off';
+    input.autocomplete = 'current-password';
 
     const err = document.createElement('div');
     err.className = 'portal-auth-error';
@@ -345,22 +377,37 @@ export class AdminView {
         err.textContent = 'Digite a senha de administrador.';
         return;
       }
-      this.adminKey = key;
-      const ok = await this.loadDashboardData();
-      if (!ok) {
-        this.adminKey = '';
-        err.textContent = 'Senha de administrador inválida.';
-        return;
-      }
+      btn.disabled = true;
+      err.textContent = '';
       try {
-        window.localStorage.setItem(ADMIN_SESSION_KEY, key);
-        window.sessionStorage.setItem(ADMIN_SESSION_KEY, key);
+        const loginResp = await fetch('/api/admin/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: key }),
+        });
+        const loginData = (await loginResp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          message?: string;
+        };
+        if (!loginResp.ok || !loginData.ok) {
+          err.textContent = loginData.message || 'Senha de administrador inválida.';
+          return;
+        }
+        input.value = '';
+        const ok = await this.loadDashboardData();
+        if (!ok) {
+          err.textContent = 'Não foi possível carregar os dados do console.';
+          return;
+        }
+        this.preparePendingQrConfirmation();
+        this.renderConsole();
+        this.startAutoRefresh();
       } catch {
-        // Ignore
+        err.textContent = 'Erro de conexão ao autenticar com o servidor.';
+      } finally {
+        btn.disabled = false;
       }
-      this.renderConsole();
-      this.startAutoRefresh();
-      void this.processPendingQrPair();
     });
 
     page.appendChild(form);
@@ -456,7 +503,7 @@ export class AdminView {
     screenLink.className = 'btn btn-sm';
     screenLink.href = '/tela';
     screenLink.target = '_blank';
-    screenLink.rel = 'noopener';
+    screenLink.rel = 'noopener noreferrer';
     screenLink.innerHTML = `${ICONS.launch}<span>Abrir /tela</span>`;
 
     const logoutBtn = document.createElement('button');
@@ -611,7 +658,7 @@ export class AdminView {
         <span class="traffic-kpi-sub">Salvas no Cloudflare KV</span>
       </div>
       <div class="admin-kpi-box">
-        <span class="traffic-kpi-label">Tráfego em ${this.metrics.date}</span>
+        <span class="traffic-kpi-label">Tráfego em ${escapeHtml(this.metrics.date)}</span>
         <strong class="traffic-kpi-value">${formatBytesHuman(totalRx)}</strong>
         <span class="traffic-kpi-sub">Download faturável · Upload ${formatBytesHuman(totalTx)}</span>
       </div>
@@ -836,12 +883,12 @@ export class AdminView {
         row.innerHTML = `
           <div class="admin-device-title">
             <span class="portal-live-dot" data-state="${dev.online ? 'live' : 'waiting'}"></span>
-            <strong>${dev.label}</strong>
+            <strong>${escapeHtml(dev.label)}</strong>
             <span class="link-card-badge">${dev.online ? 'Online' : 'Offline'}</span>
           </div>
-          <span class="admin-quick-meta">${dev.unitName}</span>
-          <span class="admin-quick-meta">${dev.activeHours || '24h'}</span>
-          <code>${dev.deviceId}</code>
+          <span class="admin-quick-meta">${escapeHtml(dev.unitName)}</span>
+          <span class="admin-quick-meta">${escapeHtml(dev.activeHours || '24h')}</span>
+          <code>${escapeHtml(dev.deviceId)}</code>
         `;
         table.appendChild(row);
       }
@@ -900,12 +947,16 @@ export class AdminView {
       try {
         const resp = await fetch('/api/admin/traffic', {
           method: 'PUT',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
-            'X-Admin-Key': this.adminKey,
           },
           body: JSON.stringify({ dailyNotice: nextNotice }),
         });
+        if (resp.status === 401) {
+          this.handleSessionExpired();
+          return;
+        }
         const data = (await resp.json()) as {
           ok?: boolean;
           traffic?: TrafficSettings;
@@ -1014,12 +1065,16 @@ export class AdminView {
         try {
           const resp = await fetch('/api/admin/traffic', {
             method: 'PUT',
+            credentials: 'same-origin',
             headers: {
               'Content-Type': 'application/json',
-              'X-Admin-Key': this.adminKey,
             },
             body: JSON.stringify({ micPolicy: item.mode }),
           });
+          if (resp.status === 401) {
+            this.handleSessionExpired();
+            return;
+          }
           const data = (await resp.json()) as {
             ok?: boolean;
             traffic?: TrafficSettings;
@@ -1063,26 +1118,29 @@ export class AdminView {
   // ===========================================================================
   // Aba 2: Telas & Pareamento
   // ===========================================================================
-  private async processPendingQrPair(): Promise<void> {
+  private preparePendingQrConfirmation(): void {
     if (!this.pendingPairCode) {
       return;
     }
-    const code = this.pendingPairCode;
+    this.pendingPairConfirm = this.pendingPairCode;
     this.pendingPairCode = null;
-
     this.activeTab = 'screens';
+  }
+
+  private async confirmPendingQrPair(code: string): Promise<void> {
+    this.pendingPairConfirm = null;
     this.qrPairBanner = {
       ok: true,
-      text: `Vinculando código ${code} automaticamente como unidade de teste...`,
+      text: `Vinculando código ${code} como unidade de teste...`,
     };
-    this.renderConsole();
+    this.renderActiveSection();
 
     try {
       const resp = await fetch('/api/admin/pair-approve', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
-          'X-Admin-Key': this.adminKey,
         },
         body: JSON.stringify({
           code,
@@ -1093,6 +1151,10 @@ export class AdminView {
           quality: 'balanced',
         }),
       });
+      if (resp.status === 401) {
+        this.handleSessionExpired();
+        return;
+      }
       const data = (await resp.json()) as {
         ok?: boolean;
         unitId?: string;
@@ -1111,7 +1173,7 @@ export class AdminView {
 
       this.qrPairBanner = {
         ok: true,
-        text: `Tela vinculada automaticamente como "${data.unitName ?? data.unitId}" (${code})!`,
+        text: `Tela vinculada como "${data.unitName ?? data.unitId}" (${code})!`,
       };
       await this.loadDashboardData();
       this.updateChromeMeta();
@@ -1119,7 +1181,7 @@ export class AdminView {
     } catch {
       this.qrPairBanner = {
         ok: false,
-        text: `Erro de rede ao vincular automaticamente o código ${code}.`,
+        text: `Erro de rede ao vincular o código ${code}.`,
       };
       this.renderActiveSection();
     }
@@ -1129,6 +1191,45 @@ export class AdminView {
     const wrap = document.createElement('div');
     wrap.className = 'admin-section-stack';
     wrap.id = 'admin-screens-panel';
+
+    if (this.pendingPairConfirm) {
+      const code = this.pendingPairConfirm;
+      const confirmBanner = document.createElement('div');
+      confirmBanner.className = 'admin-qr-banner is-confirm';
+
+      const msgEl = document.createElement('span');
+      const strongCode = document.createElement('strong');
+      strongCode.textContent = code;
+      msgEl.append(
+        'Confirmar vínculo da tela com código ',
+        strongCode,
+        ' (criará nova unidade de teste)?',
+      );
+
+      const actionsEl = document.createElement('div');
+      actionsEl.className = 'admin-qr-confirm-actions';
+
+      const approveQrBtn = document.createElement('button');
+      approveQrBtn.type = 'button';
+      approveQrBtn.className = 'btn btn-primary btn-sm';
+      approveQrBtn.textContent = 'Confirmar e Vincular';
+      approveQrBtn.addEventListener('click', () => {
+        void this.confirmPendingQrPair(code);
+      });
+
+      const cancelQrBtn = document.createElement('button');
+      cancelQrBtn.type = 'button';
+      cancelQrBtn.className = 'btn btn-sm';
+      cancelQrBtn.textContent = 'Cancelar';
+      cancelQrBtn.addEventListener('click', () => {
+        this.pendingPairConfirm = null;
+        confirmBanner.remove();
+      });
+
+      actionsEl.append(approveQrBtn, cancelQrBtn);
+      confirmBanner.append(msgEl, actionsEl);
+      wrap.appendChild(confirmBanner);
+    }
 
     if (this.qrPairBanner) {
       const banner = document.createElement('div');
@@ -1207,9 +1308,9 @@ export class AdminView {
 
       const resp = await fetch('/api/admin/pair-approve', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
-          'X-Admin-Key': this.adminKey,
         },
         body: JSON.stringify({
           code: codeInput.value.trim(),
@@ -1222,6 +1323,10 @@ export class AdminView {
           activeHours: pairHoursInput.value.trim() || undefined,
         }),
       });
+      if (resp.status === 401) {
+        this.handleSessionExpired();
+        return;
+      }
 
       const data = (await resp.json()) as { ok?: boolean; message?: string };
       if (!resp.ok || !data.ok) {
@@ -1269,10 +1374,10 @@ export class AdminView {
         head.innerHTML = `
           <div class="admin-device-title">
             <span class="portal-live-dot" data-state="${dev.online ? 'live' : 'waiting'}"></span>
-            <strong>${dev.label}</strong>
+            <strong>${escapeHtml(dev.label)}</strong>
             <span class="link-card-badge">${dev.online ? 'Online' : 'Offline'}</span>
           </div>
-          <code>${dev.deviceId} · v${dev.configVersion}</code>
+          <code>${escapeHtml(dev.deviceId)} · v${dev.configVersion}</code>
         `;
 
         const controls = document.createElement('div');
@@ -1306,11 +1411,11 @@ export class AdminView {
         saveBtn.textContent = 'Aplicar';
         saveBtn.addEventListener('click', async () => {
           saveBtn.textContent = 'Salvando...';
-          await fetch('/api/admin/device', {
+          const resp = await fetch('/api/admin/device', {
             method: 'PUT',
+            credentials: 'same-origin',
             headers: {
               'Content-Type': 'application/json',
-              'X-Admin-Key': this.adminKey,
             },
             body: JSON.stringify({
               deviceId: dev.deviceId,
@@ -1323,6 +1428,10 @@ export class AdminView {
               pushToTalk: dev.pushToTalk,
             }),
           });
+          if (resp.status === 401) {
+            this.handleSessionExpired();
+            return;
+          }
           await this.loadDashboardData();
           this.updateChromeMeta();
           this.renderActiveSection();
@@ -1336,10 +1445,14 @@ export class AdminView {
           if (!window.confirm(`Revogar e desvincular a tela "${dev.label}"?`)) {
             return;
           }
-          await fetch(`/api/admin/device?deviceId=${encodeURIComponent(dev.deviceId)}`, {
+          const resp = await fetch(`/api/admin/device?deviceId=${encodeURIComponent(dev.deviceId)}`, {
             method: 'DELETE',
-            headers: { 'X-Admin-Key': this.adminKey },
+            credentials: 'same-origin',
           });
+          if (resp.status === 401) {
+            this.handleSessionExpired();
+            return;
+          }
           await this.loadDashboardData();
           this.updateChromeMeta();
           this.renderActiveSection();
@@ -1623,9 +1736,9 @@ export class AdminView {
       try {
         const resp = await fetch('/api/admin/traffic', {
           method: 'PUT',
+          credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
-            'X-Admin-Key': this.adminKey,
           },
           body: JSON.stringify({
             gridResolution: gridResSel.value,
@@ -1636,6 +1749,10 @@ export class AdminView {
             dailyNotice: this.traffic.dailyNotice ?? '',
           }),
         });
+        if (resp.status === 401) {
+          this.handleSessionExpired();
+          return;
+        }
         const data = (await resp.json()) as {
           ok?: boolean;
           traffic?: TrafficSettings;
@@ -1700,12 +1817,16 @@ export class AdminView {
       ];
       const resp = await fetch('/api/admin/units', {
         method: 'PUT',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
-          'X-Admin-Key': this.adminKey,
         },
         body: JSON.stringify({ units: nextUnits }),
       });
+      if (resp.status === 401) {
+        this.handleSessionExpired();
+        return;
+      }
       if (resp.ok) {
         await this.loadDashboardData();
         this.updateChromeMeta();
@@ -1721,7 +1842,7 @@ export class AdminView {
       card.className = 'unit-card';
       const main = document.createElement('div');
       main.className = 'unit-card-main';
-      main.innerHTML = `<strong>${u.name}</strong><span>${u.location ? `${u.location} · ${u.id}` : u.id}</span>`;
+      main.innerHTML = `<strong>${escapeHtml(u.name)}</strong><span>${escapeHtml(u.location ? `${u.location} · ${u.id}` : u.id)}</span>`;
       card.appendChild(main);
 
       if (this.units.length > 1) {
@@ -1734,12 +1855,16 @@ export class AdminView {
           const next = this.units.filter((item) => item.id !== u.id);
           const resp = await fetch('/api/admin/units', {
             method: 'PUT',
+            credentials: 'same-origin',
             headers: {
               'Content-Type': 'application/json',
-              'X-Admin-Key': this.adminKey,
             },
             body: JSON.stringify({ units: next }),
           });
+          if (resp.status === 401) {
+            this.handleSessionExpired();
+            return;
+          }
           if (resp.ok) {
             await this.loadDashboardData();
             this.updateChromeMeta();
@@ -1777,7 +1902,7 @@ export class AdminView {
     urlCard.innerHTML = `
       <strong>URL fixa para todas as telas</strong>
       <p class="traffic-internal-note">Configure esta URL no navegador em modo Kiosk ou como página inicial do APK Android. Ao abrir pela primeira vez, a tela exibe o código de pareamento de 6 dígitos.</p>
-      <code class="admin-url-code">${fixedTelaUrl}</code>
+      <code class="admin-url-code">${escapeHtml(fixedTelaUrl)}</code>
     `;
     const copyTelaBtn = document.createElement('button');
     copyTelaBtn.type = 'button';
@@ -1821,8 +1946,8 @@ export class AdminView {
         mode: 'mirror',
         transport: 'local',
       });
-      window.open(urlB, '_blank', 'noopener');
-      window.open(urlA, '_blank', 'noopener');
+      window.open(urlB, '_blank', 'noopener,noreferrer');
+      window.open(urlA, '_blank', 'noopener,noreferrer');
     });
     demoCard.appendChild(demoBtn);
 
@@ -1834,12 +1959,15 @@ export class AdminView {
   private logout(): void {
     this.destroy();
     try {
-      window.localStorage.removeItem(ADMIN_SESSION_KEY);
-      window.sessionStorage.removeItem(ADMIN_SESSION_KEY);
+      window.localStorage.removeItem(LEGACY_ADMIN_SESSION_KEY);
+      window.sessionStorage.removeItem(LEGACY_ADMIN_SESSION_KEY);
     } catch {
       // Ignore
     }
-    this.adminKey = '';
+    void fetch('/api/admin/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+    }).catch(() => {});
     this.renderLogin();
   }
 

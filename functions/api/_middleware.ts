@@ -1,25 +1,25 @@
 import { type PortalEnv } from '../_lib/env';
 import { corsHeaders, isOriginAllowed, jsonResponse } from '../_lib/http';
 
+function applyApiSecurityHeaders(target: Headers, cors: Record<string, string>): void {
+  for (const [key, value] of Object.entries(cors)) {
+    target.set(key, value);
+  }
+  target.set('Cache-Control', 'no-store');
+  target.set('Pragma', 'no-cache');
+  target.set('X-Content-Type-Options', 'nosniff');
+  target.set('X-Frame-Options', 'DENY');
+  target.set('Referrer-Policy', 'no-referrer');
+  target.set('Cross-Origin-Resource-Policy', 'same-origin');
+}
+
 export const onRequest: PagesFunction<PortalEnv> = async (context) => {
   const headers = corsHeaders(context.env, context.request);
 
-  if (context.request.method === 'OPTIONS') {
-    if (!isOriginAllowed(context.env, context.request)) {
+  if (!isOriginAllowed(context.env, context.request)) {
+    if (context.request.method === 'OPTIONS') {
       return new Response(null, { status: 403, headers });
     }
-    return new Response(null, {
-      status: 204,
-      headers,
-    });
-  }
-
-  if (
-    (context.request.method === 'POST' ||
-      context.request.method === 'PUT' ||
-      context.request.method === 'DELETE') &&
-    !isOriginAllowed(context.env, context.request)
-  ) {
     return jsonResponse(
       {
         error: 'ORIGIN_FORBIDDEN',
@@ -30,14 +30,31 @@ export const onRequest: PagesFunction<PortalEnv> = async (context) => {
     );
   }
 
-  const response = await context.next();
-  const nextHeaders = new Headers(response.headers);
-
-  for (const [key, value] of Object.entries(headers)) {
-    nextHeaders.set(key, value);
+  if (context.request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers,
+    });
   }
-  nextHeaders.set('Cache-Control', 'no-store');
-  nextHeaders.set('X-Content-Type-Options', 'nosniff');
+
+  let response: Response;
+  try {
+    response = await context.next();
+  } catch {
+    const errResp = jsonResponse(
+      {
+        error: 'INTERNAL_ERROR',
+        message: 'Erro interno do servidor.',
+      },
+      500,
+      headers,
+    );
+    applyApiSecurityHeaders(errResp.headers, headers);
+    return errResp;
+  }
+
+  const nextHeaders = new Headers(response.headers);
+  applyApiSecurityHeaders(nextHeaders, headers);
 
   return new Response(response.body, {
     status: response.status,
