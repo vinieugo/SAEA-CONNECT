@@ -932,7 +932,11 @@ export class AdminView {
     noticeForm.append(noticeInput, noticeActions);
     noticePanel.append(noticeHead, noticeForm, noticeFeedback);
 
-    // Card: Controle Global de Microfones
+    wrap.append(kpiStrip, this.buildMicPolicyPanel(), chartPanel, noticePanel, quickPanel);
+    return wrap;
+  }
+
+  private buildMicPolicyPanel(): HTMLElement {
     const micPanel = document.createElement('section');
     micPanel.className = 'admin-panel';
     const micHead = document.createElement('div');
@@ -1034,9 +1038,7 @@ export class AdminView {
     }
 
     micPanel.append(micHead, micGrid, micFeedback);
-
-    wrap.append(kpiStrip, chartPanel, micPanel, noticePanel, quickPanel);
-    return wrap;
+    return micPanel;
   }
 
   private async selectMetricsDate(date: string): Promise<void> {
@@ -1133,6 +1135,8 @@ export class AdminView {
       banner.append(msgEl, closeBtn);
       wrap.appendChild(banner);
     }
+
+    wrap.appendChild(this.buildMicPolicyPanel());
 
     // Card 1: Parear nova tela
     const pairCard = document.createElement('section');
