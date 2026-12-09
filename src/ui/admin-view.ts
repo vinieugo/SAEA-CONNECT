@@ -10,6 +10,7 @@ import type {
   AmbientProfileMode,
   DailyTrafficMetrics,
   GridResolutionMode,
+  MicPolicyMode,
   QualityPresetId,
   TrafficSettings,
 } from '../types/portal';
@@ -931,7 +932,110 @@ export class AdminView {
     noticeForm.append(noticeInput, noticeActions);
     noticePanel.append(noticeHead, noticeForm, noticeFeedback);
 
-    wrap.append(kpiStrip, chartPanel, noticePanel, quickPanel);
+    // Card: Controle Global de Microfones
+    const micPanel = document.createElement('section');
+    micPanel.className = 'admin-panel';
+    const micHead = document.createElement('div');
+    micHead.className = 'admin-panel-head';
+    micHead.innerHTML = `<div><h2>Controle Global de Microfones</h2><span class="units-panel-sub">Habilite e trave todos os microfones abertos, bloqueie todos fechados ou deixe livre para controle local em cada tela.</span></div>`;
+
+    const micGrid = document.createElement('div');
+    micGrid.className = 'admin-mic-policy-grid';
+
+    const micFeedback = document.createElement('div');
+    micFeedback.className = 'admin-feedback';
+
+    const micOptions: Array<{
+      mode: MicPolicyMode;
+      title: string;
+      desc: string;
+      toneClass: string;
+    }> = [
+      {
+        mode: 'user',
+        title: 'Livre na tela',
+        desc: 'Cada unidade liga/desliga o próprio microfone',
+        toneClass: '',
+      },
+      {
+        mode: 'locked_open',
+        title: 'Todos abertos (Travado)',
+        desc: 'Liga o áudio em todas as telas e impede silenciar',
+        toneClass: 'is-open',
+      },
+      {
+        mode: 'locked_closed',
+        title: 'Todos fechados (Travado)',
+        desc: 'Desliga e bloqueia o microfone em todas as telas',
+        toneClass: 'is-closed',
+      },
+    ];
+
+    const micBtns = new Map<MicPolicyMode, HTMLButtonElement>();
+    const currentMicPolicy: MicPolicyMode = this.traffic.micPolicy ?? 'user';
+
+    const syncMicButtons = (activeMode: MicPolicyMode) => {
+      for (const [mode, btn] of micBtns.entries()) {
+        btn.classList.toggle('is-active', mode === activeMode);
+      }
+    };
+
+    for (const item of micOptions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `admin-mic-policy-btn ${item.toneClass}`.trim();
+      if (item.mode === currentMicPolicy) {
+        btn.classList.add('is-active');
+      }
+      btn.innerHTML = `<strong>${item.title}</strong><span>${item.desc}</span>`;
+      btn.addEventListener('click', async () => {
+        for (const b of micBtns.values()) {
+          b.disabled = true;
+        }
+        micFeedback.className = 'admin-feedback';
+        micFeedback.textContent = 'Aplicando política global de microfone...';
+        try {
+          const resp = await fetch('/api/admin/traffic', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Admin-Key': this.adminKey,
+            },
+            body: JSON.stringify({ micPolicy: item.mode }),
+          });
+          const data = (await resp.json()) as {
+            ok?: boolean;
+            traffic?: TrafficSettings;
+            message?: string;
+          };
+          if (!resp.ok || !data.ok || !data.traffic) {
+            micFeedback.className = 'admin-feedback is-error';
+            micFeedback.textContent =
+              data.message || 'Falha ao atualizar política de microfones.';
+            return;
+          }
+          this.traffic = data.traffic;
+          this.draftTraffic = { ...this.draftTraffic, micPolicy: data.traffic.micPolicy };
+          syncMicButtons(data.traffic.micPolicy ?? item.mode);
+          micFeedback.className = 'admin-feedback is-ok';
+          micFeedback.textContent =
+            'Política aplicada! As telas atualizam automaticamente sem reiniciar o vídeo.';
+        } catch {
+          micFeedback.className = 'admin-feedback is-error';
+          micFeedback.textContent = 'Erro de conexão ao salvar política de microfones.';
+        } finally {
+          for (const b of micBtns.values()) {
+            b.disabled = false;
+          }
+        }
+      });
+      micBtns.set(item.mode, btn);
+      micGrid.appendChild(btn);
+    }
+
+    micPanel.append(micHead, micGrid, micFeedback);
+
+    wrap.append(kpiStrip, chartPanel, micPanel, noticePanel, quickPanel);
     return wrap;
   }
 

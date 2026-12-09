@@ -22,6 +22,7 @@ import type {
   DiagnosticsSnapshot,
   DrawSegment,
   FitMode,
+  MicPolicyMode,
   PortalConfig,
   PortalMode,
   PortalSignal,
@@ -147,6 +148,8 @@ export class PortalView {
   private noticeTimer: number | null = null;
   private waveOverlayTimer: number | null = null;
   private isConnecting = false;
+  private micPolicy: MicPolicyMode = 'user';
+  private pendingMicUnlockHandler: (() => void) | null = null;
   private destroyed = false;
 
   private readonly handleKeyDown = (event: KeyboardEvent) => {
@@ -371,6 +374,7 @@ export class PortalView {
 
     this.clearReconnectTimers();
     this.stopAutoMuteTimer();
+    this.clearPendingMicUnlock();
 
     if (this.telemetryTimer !== null) {
       window.clearInterval(this.telemetryTimer);
@@ -742,6 +746,8 @@ export class PortalView {
     });
 
     this.host.appendChild(this.rootEl);
+    this.micPolicy = this.config.traffic?.micPolicy ?? 'user';
+    this.hud.setMicPolicy(this.micPolicy);
     this.updateStandbyCopy();
     this.updateIdentityBadge();
     this.updateClockDisplay();
@@ -837,6 +843,7 @@ export class PortalView {
           preset: getQualityPreset(this.config.quality),
           isSimulatedCamera: this.localMedia.getIsSimulatedCamera(),
         });
+        void this.enforceMicPolicy(false);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Erro ao conectar ao portal.';
         if (msg.toLowerCase().includes('chave de acesso') || msg.toLowerCase().includes('unauthorized')) {
@@ -1711,7 +1718,7 @@ export class PortalView {
   }
 
   private async handlePttPress(): Promise<void> {
-    if (this.isSleeping || this.isPrivacyPaused) {
+    if (this.isSleeping || this.isPrivacyPaused || this.micPolicy !== 'user') {
       return;
     }
     if (this.pttReleaseTimer !== null) {
@@ -1728,6 +1735,9 @@ export class PortalView {
   }
 
   private handlePttRelease(): void {
+    if (this.micPolicy !== 'user') {
+      return;
+    }
     if (this.pttReleaseTimer !== null) {
       window.clearTimeout(this.pttReleaseTimer);
     }
@@ -1784,27 +1794,148 @@ export class PortalView {
     this.pipVideoEl.srcObject = null;
   }
 
-  private async toggleAudio(): Promise<void> {
-    if (this.isSleeping) {
-      return;
+  private clearPendingMicUnlock(): void {
+    if (this.pendingMicUnlockHandler && this.rootEl) {
+      this.rootEl.removeEventListener('pointerdown', this.pendingMicUnlockHandler);
     }
-    if (!this.audioEnabled) {
-      try {
-        const micTrack = await this.localMedia.enableAudio();
-        await this.transport?.setAudioTrack(micTrack);
-        this.audioEnabled = true;
-        this.updateTileAudioState();
+    this.pendingMicUnlockHandler = null;
+  }
 
-        if (this.config.autoMuteSeconds > 0) {
-          this.startAutoMuteTimer(this.config.autoMuteSeconds);
-        } else {
-          this.hud.setAudioState(true);
-        }
-      } catch (err) {
+  private async enablePortalAudio(options?: {
+    ignoreAutoMute?: boolean;
+    silentError?: boolean;
+  }): Promise<boolean> {
+    try {
+      const micTrack = await this.localMedia.enableAudio();
+      await this.transport?.setAudioTrack(micTrack);
+      this.audioEnabled = true;
+      this.clearPendingMicUnlock();
+      this.updateTileAudioState();
+
+      const useAutoMute =
+        !options?.ignoreAutoMute &&
+        this.micPolicy !== 'locked_open' &&
+        this.config.autoMuteSeconds > 0;
+      if (useAutoMute) {
+        this.startAutoMuteTimer(this.config.autoMuteSeconds);
+      } else {
+        this.stopAutoMuteTimer();
+        this.hud.setAudioState(true);
+      }
+      return true;
+    } catch (err) {
+      if (!options?.silentError) {
         const msg =
           err instanceof Error ? err.message : 'Não foi possível ativar o microfone.';
         this.showStatusPill(msg, 'error', 4000);
       }
+      return false;
+    }
+  }
+
+  async applyMicPolicy(policy: MicPolicyMode): Promise<void> {
+    if (this.destroyed || this.micPolicy === policy) {
+      return;
+    }
+    this.micPolicy = policy;
+    this.config.traffic = {
+      ...(this.config.traffic ?? DEFAULT_TRAFFIC_SETTINGS),
+      micPolicy: policy,
+    };
+    this.clearPendingMicUnlock();
+    this.hud.setMicPolicy(policy);
+    await this.enforceMicPolicy(true);
+  }
+
+  private async enforceMicPolicy(announce = false): Promise<void> {
+    if (this.destroyed) {
+      return;
+    }
+
+    if (this.micPolicy === 'locked_closed') {
+      this.clearPendingMicUnlock();
+      this.disablePortalAudio();
+      this.hud.setMicPolicy('locked_closed');
+      if (announce && !this.isSleeping) {
+        this.showStatusPill('Microfones bloqueados pelo administrador.', 'warn', 3500);
+      }
+      return;
+    }
+
+    if (this.micPolicy === 'locked_open') {
+      if (this.isSleeping || this.isPrivacyPaused) {
+        return;
+      }
+      if (this.audioEnabled) {
+        this.stopAutoMuteTimer();
+        this.hud.setAudioState(true);
+        this.hud.setMicPolicy('locked_open');
+        if (announce) {
+          this.showStatusPill(
+            'Microfones habilitados e travados abertos pelo administrador.',
+            'info',
+            3500,
+          );
+        }
+        return;
+      }
+
+      const enabled = await this.enablePortalAudio({ ignoreAutoMute: true, silentError: true });
+      this.hud.setMicPolicy('locked_open');
+      if (enabled) {
+        if (announce) {
+          this.showStatusPill(
+            'Microfones habilitados e travados abertos pelo administrador.',
+            'info',
+            3500,
+          );
+        }
+        return;
+      }
+
+      this.showStatusPill(
+        'Áudio aberto pelo administrador — toque na tela para liberar o microfone.',
+        'warn',
+        5000,
+      );
+      if (!this.pendingMicUnlockHandler && this.rootEl) {
+        this.pendingMicUnlockHandler = () => {
+          this.clearPendingMicUnlock();
+          if (!this.destroyed && this.micPolicy === 'locked_open' && !this.audioEnabled) {
+            void this.enablePortalAudio({ ignoreAutoMute: true });
+          }
+        };
+        this.rootEl.addEventListener('pointerdown', this.pendingMicUnlockHandler, { once: true });
+      }
+      return;
+    }
+
+    this.clearPendingMicUnlock();
+    this.hud.setMicPolicy('user');
+    if (announce && !this.isSleeping) {
+      this.showStatusPill('Controle de microfone liberado na tela.', 'info', 3000);
+    }
+  }
+
+  private async toggleAudio(): Promise<void> {
+    if (this.isSleeping) {
+      return;
+    }
+    if (this.micPolicy === 'locked_closed') {
+      this.showStatusPill('Microfone bloqueado pelo administrador.', 'warn', 3000);
+      return;
+    }
+    if (this.micPolicy === 'locked_open') {
+      if (!this.audioEnabled) {
+        await this.enablePortalAudio({ ignoreAutoMute: true });
+        this.hud.setMicPolicy('locked_open');
+      } else {
+        this.showStatusPill('Microfone travado aberto pelo administrador.', 'info', 3000);
+      }
+      return;
+    }
+    if (!this.audioEnabled) {
+      await this.enablePortalAudio();
       return;
     }
 
@@ -1893,6 +2024,7 @@ export class PortalView {
       this.presenceDetector?.setPaused(false);
       await this.transport?.setPrivacyPaused?.(false);
       this.showStatusPill('Transmissão retomada', 'info', 2500);
+      void this.enforceMicPolicy(false);
     }
   }
 
@@ -2057,6 +2189,7 @@ export class PortalView {
     this.isSleeping = true;
     this.sleptAt = Date.now();
     this.clearReconnectTimers();
+    this.clearPendingMicUnlock();
     this.disablePortalAudio();
     this.reconnectingSince = null;
 

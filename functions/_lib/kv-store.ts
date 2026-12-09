@@ -38,6 +38,7 @@ export interface PairingRecord {
 
 export type GridResolutionMode = '180p' | '360p' | '720p';
 export type AmbientProfileMode = 'ultra' | 'balanced' | 'smooth';
+export type MicPolicyMode = 'user' | 'locked_open' | 'locked_closed';
 
 export interface StoredTrafficSettings {
   gridResolution: GridResolutionMode;
@@ -46,6 +47,7 @@ export interface StoredTrafficSettings {
   ambientProfile: AmbientProfileMode;
   defaultActiveHours: string;
   dailyNotice?: string;
+  micPolicy?: MicPolicyMode;
   version: number;
   updatedAt: number;
 }
@@ -57,6 +59,7 @@ export const DEFAULT_TRAFFIC_SETTINGS: StoredTrafficSettings = {
   ambientProfile: 'ultra',
   defaultActiveHours: '07:00-18:00',
   dailyNotice: '',
+  micPolicy: 'user',
   version: 1,
   updatedAt: 0,
 };
@@ -280,6 +283,13 @@ function normalizeDailyNotice(v: unknown): string {
   return v.trim().replace(/\s+/g, ' ').slice(0, 140);
 }
 
+function normalizeMicPolicy(v: unknown): MicPolicyMode {
+  if (v === 'user' || v === 'locked_open' || v === 'locked_closed') {
+    return v;
+  }
+  return 'user';
+}
+
 export async function getTrafficSettingsFromKv(
   env: PortalEnv,
 ): Promise<StoredTrafficSettings> {
@@ -305,6 +315,7 @@ export async function getTrafficSettingsFromKv(
           typeof stored.dailyNotice === 'string'
             ? normalizeDailyNotice(stored.dailyNotice)
             : '',
+        micPolicy: normalizeMicPolicy(stored.micPolicy),
         version:
           typeof stored.version === 'number' && Number.isFinite(stored.version) && stored.version > 0
             ? stored.version
@@ -351,6 +362,10 @@ export async function saveTrafficSettingsToKv(
       input.dailyNotice !== undefined
         ? normalizeDailyNotice(input.dailyNotice)
         : current.dailyNotice ?? '',
+    micPolicy:
+      input.micPolicy !== undefined
+        ? normalizeMicPolicy(input.micPolicy)
+        : current.micPolicy ?? 'user',
     version: current.version + 1,
     updatedAt: Date.now(),
   };

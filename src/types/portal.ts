@@ -2,6 +2,7 @@ export type PortalMode = 'mirror' | 'grid';
 export type QualityPresetId = 'eco' | 'balanced' | 'hd';
 export type GridResolutionMode = '180p' | '360p' | '720p';
 export type AmbientProfileMode = 'ultra' | 'balanced' | 'smooth';
+export type MicPolicyMode = 'user' | 'locked_open' | 'locked_closed';
 export type TransportMode = 'auto' | 'livekit' | 'cloudflare' | 'local';
 export type ResolvedTransport = 'livekit' | 'cloudflare' | 'local';
 export type FitMode = 'cover' | 'contain';
@@ -24,6 +25,7 @@ export interface TrafficSettings {
   ambientProfile: AmbientProfileMode;
   defaultActiveHours: string;
   dailyNotice?: string;
+  micPolicy?: MicPolicyMode;
   version: number;
   updatedAt: number;
 }

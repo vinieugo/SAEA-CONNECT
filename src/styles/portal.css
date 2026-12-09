@@ -1042,6 +1042,17 @@ select {
   border-color: rgba(134, 239, 172, 0.55);
 }
 
+.hud-circle-btn.is-mic-locked-open {
+  border-color: rgba(52, 211, 153, 0.72);
+}
+
+.hud-circle-btn.is-mic-locked-closed {
+  background: rgba(127, 29, 29, 0.42);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: rgba(254, 202, 202, 0.85);
+  opacity: 0.82;
+}
+
 .hud-circle-btn.is-privacy-paused {
   background: #dc2626;
   border-color: rgba(252, 165, 165, 0.55);
@@ -3040,12 +3051,71 @@ select {
   align-items: center;
 }
 
+.admin-mic-policy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.admin-mic-policy-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 4px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: #0d1420;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.admin-mic-policy-btn:hover:not(:disabled) {
+  border-color: rgba(148, 163, 184, 0.45);
+  background: #131d2e;
+}
+
+.admin-mic-policy-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.admin-mic-policy-btn strong {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.admin-mic-policy-btn span {
+  font-size: 0.76rem;
+  line-height: 1.35;
+}
+
+.admin-mic-policy-btn.is-active {
+  border-color: var(--border-bright);
+  background: #142238;
+  color: #e2e8f0;
+}
+
+.admin-mic-policy-btn.is-open.is-active {
+  border-color: rgba(52, 211, 153, 0.65);
+  background: rgba(20, 83, 45, 0.42);
+}
+
+.admin-mic-policy-btn.is-closed.is-active {
+  border-color: rgba(248, 113, 113, 0.62);
+  background: rgba(127, 29, 29, 0.36);
+}
+
 @media (max-width: 960px) {
   .admin-pair-form,
   .admin-device-controls,
   .admin-traffic-grid,
   .admin-tools-grid,
-  .admin-notice-form {
+  .admin-notice-form,
+  .admin-mic-policy-grid {
     grid-template-columns: 1fr;
   }
 

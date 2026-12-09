@@ -2,6 +2,7 @@ import { QUALITY_PRESETS } from '../config/presets';
 import { isHorionSpecificLabel, type MediaDeviceOption } from '../media/devices';
 import type {
   FitMode,
+  MicPolicyMode,
   PortalMode,
   QualityPresetId,
   ReactionEmoji,
@@ -69,6 +70,8 @@ export class ControlsHud {
   private drawerOpen = false;
   private reactionsOpen = false;
   private pttMode = false;
+  private micPolicy: MicPolicyMode = 'user';
+  private audioLive = false;
   private idleTimer: number | null = null;
   private reactionCooldownTimer: number | null = null;
   private destroyed = false;
@@ -440,16 +443,52 @@ export class ControlsHud {
   }
 
   setAudioState(enabled: boolean, remainingSeconds?: number): void {
+    this.audioLive = enabled;
     this.audioBtn.classList.toggle('is-audio-live', enabled);
-    this.audioIconWrap.innerHTML = enabled ? ICONS.micOn : ICONS.micOff;
-    this.audioLabelEl.textContent = enabled ? 'No ar' : 'Falar';
-    if (enabled && remainingSeconds && remainingSeconds > 0) {
+    if (this.micPolicy === 'user') {
+      this.audioIconWrap.innerHTML = enabled ? ICONS.micOn : ICONS.micOff;
+      this.audioLabelEl.textContent = enabled ? 'No ar' : 'Falar';
+    } else if (this.micPolicy === 'locked_open') {
+      this.audioIconWrap.innerHTML = ICONS.micOn;
+      this.audioLabelEl.textContent = enabled ? 'No ar · Fixo' : 'Liberar som';
+    } else {
+      this.audioIconWrap.innerHTML = ICONS.lock;
+      this.audioLabelEl.textContent = 'Bloqueado';
+    }
+    if (enabled && remainingSeconds && remainingSeconds > 0 && this.micPolicy !== 'locked_open') {
       this.audioCountdownEl.textContent = `${remainingSeconds}s`;
       this.audioCountdownEl.hidden = false;
     } else {
       this.audioCountdownEl.textContent = '';
       this.audioCountdownEl.hidden = true;
     }
+  }
+
+  setMicPolicy(policy: MicPolicyMode): void {
+    this.micPolicy = policy;
+    this.audioBtn.classList.toggle('is-mic-locked-open', policy === 'locked_open');
+    this.audioBtn.classList.toggle('is-mic-locked-closed', policy === 'locked_closed');
+
+    if (policy === 'locked_open') {
+      this.audioBtn.title = 'Microfone travado aberto pelo administrador';
+      this.audioCountdownEl.textContent = '';
+      this.audioCountdownEl.hidden = true;
+      this.pttHoldBtn.classList.remove('is-visible');
+      this.pttChipBtn.disabled = true;
+    } else if (policy === 'locked_closed') {
+      this.audioBtn.classList.remove('is-audio-live');
+      this.audioBtn.title = 'Microfone bloqueado pelo administrador';
+      this.audioCountdownEl.textContent = '';
+      this.audioCountdownEl.hidden = true;
+      this.pttHoldBtn.classList.remove('is-visible');
+      this.pttChipBtn.disabled = true;
+    } else {
+      this.audioBtn.title = 'Ligar / mutar microfone (M)';
+      this.pttHoldBtn.classList.toggle('is-visible', this.pttMode);
+      this.pttChipBtn.disabled = false;
+    }
+
+    this.setAudioState(this.audioLive);
   }
 
   setDiagnosticsActive(active: boolean): void {
@@ -482,7 +521,7 @@ export class ControlsHud {
   setPttMode(enabled: boolean): void {
     this.pttMode = enabled;
     this.pttChipBtn.classList.toggle('is-active', enabled);
-    this.pttHoldBtn.classList.toggle('is-visible', enabled);
+    this.pttHoldBtn.classList.toggle('is-visible', enabled && this.micPolicy === 'user');
   }
 
   startReactionCooldown(ms = 3000): void {

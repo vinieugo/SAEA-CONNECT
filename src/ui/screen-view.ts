@@ -412,7 +412,7 @@ export class ScreenView {
     if (next && nextTrafficVersion !== this.currentTrafficVersion) {
       const prevT = this.currentTraffic;
       const nextT = next.traffic;
-      const onlyNoticeChanged =
+      const onlyLiveUiChanged =
         Boolean(prevT && nextT) &&
         prevT!.gridResolution === nextT!.gridResolution &&
         prevT!.expandedQuality === nextT!.expandedQuality &&
@@ -420,10 +420,11 @@ export class ScreenView {
         prevT!.ambientProfile === nextT!.ambientProfile &&
         (prevT!.defaultActiveHours ?? '') === (nextT!.defaultActiveHours ?? '');
 
-      if (onlyNoticeChanged) {
+      if (onlyLiveUiChanged) {
         this.currentTrafficVersion = nextTrafficVersion;
         this.currentTraffic = nextT;
         this.portalView?.updateDailyNotice(nextT?.dailyNotice ?? '');
+        void this.portalView?.applyMicPolicy(nextT?.micPolicy ?? 'user');
       } else {
         await this.launchManagedPortal(creds, next);
         return;

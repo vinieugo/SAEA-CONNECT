@@ -57,6 +57,7 @@ export const DEFAULT_TRAFFIC_SETTINGS: TrafficSettings = {
   ambientProfile: 'ultra',
   defaultActiveHours: '07:00-18:00',
   dailyNotice: '',
+  micPolicy: 'user',
   version: 1,
   updatedAt: 0,
 };
