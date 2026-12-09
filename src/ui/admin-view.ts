@@ -35,7 +35,7 @@ interface AdminDeviceSummary {
   configVersion: number;
 }
 
-type AdminTabId = 'overview' | 'screens' | 'traffic' | 'units' | 'tools';
+type AdminTabId = 'overview' | 'screens' | 'settings' | 'units' | 'tools';
 
 interface NavTabMeta {
   id: AdminTabId;
@@ -64,11 +64,11 @@ const ADMIN_TABS: NavTabMeta[] = [
     icon: ICONS.monitor,
   },
   {
-    id: 'traffic',
-    label: 'Tráfego & Custos',
-    shortLabel: 'Tráfego',
-    title: 'Customização de Tráfego',
-    subtitle: 'Ajuste qualidade visual e presença com projeção de consumo mensal.',
+    id: 'settings',
+    label: 'Configurações Globais',
+    shortLabel: 'Global',
+    title: 'Configurações Globais da Rede',
+    subtitle: 'Política de microfones, recado do mural, qualidade de vídeo, horário padrão e custos.',
     icon: ICONS.sliders,
   },
   {
@@ -564,8 +564,8 @@ export class AdminView {
       case 'screens':
         this.contentEl.appendChild(this.renderScreensSection());
         break;
-      case 'traffic':
-        this.contentEl.appendChild(this.renderTrafficSection());
+      case 'settings':
+        this.contentEl.appendChild(this.renderGlobalSettingsSection());
         break;
       case 'units':
         this.contentEl.appendChild(this.renderUnitsSection());
@@ -848,7 +848,22 @@ export class AdminView {
       quickPanel.appendChild(table);
     }
 
-    // Card: Recado do Dia no Mural
+    wrap.append(kpiStrip, chartPanel, quickPanel);
+    return wrap;
+  }
+
+  private renderGlobalSettingsSection(): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'admin-section-stack';
+    wrap.append(
+      this.buildMicPolicyPanel(),
+      this.buildDailyNoticePanel(),
+      this.renderTrafficSection(),
+    );
+    return wrap;
+  }
+
+  private buildDailyNoticePanel(): HTMLElement {
     const noticePanel = document.createElement('section');
     noticePanel.className = 'admin-panel';
     const noticeHead = document.createElement('div');
@@ -931,9 +946,7 @@ export class AdminView {
     noticeActions.append(noticeSaveBtn, noticeClearBtn);
     noticeForm.append(noticeInput, noticeActions);
     noticePanel.append(noticeHead, noticeForm, noticeFeedback);
-
-    wrap.append(kpiStrip, this.buildMicPolicyPanel(), chartPanel, noticePanel, quickPanel);
-    return wrap;
+    return noticePanel;
   }
 
   private buildMicPolicyPanel(): HTMLElement {
@@ -1135,8 +1148,6 @@ export class AdminView {
       banner.append(msgEl, closeBtn);
       wrap.appendChild(banner);
     }
-
-    wrap.appendChild(this.buildMicPolicyPanel());
 
     // Card 1: Parear nova tela
     const pairCard = document.createElement('section');
